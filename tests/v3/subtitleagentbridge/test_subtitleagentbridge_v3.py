@@ -1,0 +1,383 @@
+from __future__ import annotations
+
+import importlib
+import json
+import sys
+import types
+from enum import Enum
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, Generic, Optional, TypeVar
+
+import pytest
+from fastapi.responses import HTMLResponse
+from pydantic import BaseModel
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+V3_PLUGINS_ROOT = REPO_ROOT / "plugins.v3"
+
+
+def _ensure_stub_host(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    """Register minimal MoviePilot V3 SDK stubs and load plugin under app.plugins namespace."""
+    for name in list(sys.modules):
+        if name == "app.plugins.subtitleagentbridge" or name.startswith("app.plugins.subtitleagentbridge."):
+            monkeypatch.delitem(sys.modules, name, raising=False)
+
+    # Reuse real host modules when running inside a MoviePilot checkout; otherwise stub minimally.
+    state = SimpleNamespace(
+        api_token="test-token-v3",
+        storages={},
+        posted_messages=[],
+    )
+
+    if "app.schemas.response" in sys.modules and "app.sdk.plugin" in sys.modules:
+        return state
+
+    T = TypeVar("T")
+
+    class Response(BaseModel, Generic[T]):
+        success: bool
+        message: str = ""
+        data: Optional[T] = None
+
+    class EventType(Enum):
+        PluginAction = "plugin.action"
+        TransferComplete = "transfer.complete"
+        UserMessage = "user.message"
+
+    class MediaType(Enum):
+        MOVIE = "电影"
+        TV = "电视剧"
+        MUSIC = "音乐"
+        UNKNOWN = "未知"
+
+    class MediaSource(str, Enum):
+        TMDB = "themoviedb"
+        Douban = "douban"
+        Bangumi = "bangumi"
+        AniList = "anilist"
+        IMDb = "imdb"
+
+        @classmethod
+        def _missing_(cls, value: object) -> Optional["MediaSource"]:
+            if not isinstance(value, str):
+                return None
+            norm = value.strip().casefold()
+            if norm == "tmdb":
+                return cls.TMDB
+            return None
+
+    class MessageType(Enum):
+        Plugin = "插件"
+        Other = "其它"
+
+    class NotificationChannel(Enum):
+        Telegram = "Telegram"
+        Wechat = "微信"
+        Web = "Web"
+
+    class Event:
+        def __init__(self, event_type: Any = None, event_data: Optional[dict[str, Any]] = None) -> None:
+            self.event_type = event_type
+            self.event_data = event_data or {}
+
+    class _EventManager:
+        def register(self, *_args: Any, **_kwargs: Any):
+            def decorator(fn):
+                return fn
+            return decorator
+
+    class _Logger:
+        def info(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def warning(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def error(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def debug(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+    class _StorageHelper:
+        def get_storage(self, ref: str) -> Any:
+            return state.storages.get(ref)
+
+    class _PluginBase:
+        def __init__(self) -> None:
+            self._data: dict[str, Any] = {}
+
+        def save_data(self, key: str, value: Any) -> None:
+            self._data[key] = value
+
+        def get_data(self, key: str) -> Any:
+            return self._data.get(key)
+
+        def get_data_path(self) -> Path:
+            return REPO_ROOT / ".pytest_tmp_data"
+
+        def post_message(self, **kwargs: Any) -> None:
+            state.posted_messages.append(kwargs)
+
+    def resolve_media_identity(media: Any = None, media_source: Any = None, media_id: Any = None):
+        src = media_source if media_source is not None else getattr(media, "media_source", None)
+        mid = media_id if media_id is not None else getattr(media, "media_id", None)
+        if not src or mid in (None, "", 0, "0"):
+            return None, None
+        return (src if isinstance(src, MediaSource) else MediaSource(str(src))), str(mid).strip()
+
+    def _pkg(name: str, is_plugins: bool = False) -> types.ModuleType:
+        mod = types.ModuleType(name)
+        mod.__path__ = [str(V3_PLUGINS_ROOT)] if is_plugins else []
+        monkeypatch.setitem(sys.modules, name, mod)
+        return mod
+
+    _pkg("app")
+    _pkg("app.schemas")
+    _pkg("app.sdk")
+    _pkg("app.plugins", is_plugins=True)
+
+    resp_mod = types.ModuleType("app.schemas.response")
+    resp_mod.Response = Response
+    monkeypatch.setitem(sys.modules, "app.schemas.response", resp_mod)
+
+    types_mod = types.ModuleType("app.schemas.types")
+    types_mod.EventType = EventType
+    types_mod.MediaSource = MediaSource
+    types_mod.MediaType = MediaType
+    types_mod.MessageType = MessageType
+    types_mod.NotificationChannel = NotificationChannel
+    monkeypatch.setitem(sys.modules, "app.schemas.types", types_mod)
+
+    cfg_mod = types.ModuleType("app.sdk.config")
+    cfg_mod.settings = SimpleNamespace(API_TOKEN=state.api_token)
+    monkeypatch.setitem(sys.modules, "app.sdk.config", cfg_mod)
+
+    evt_mod = types.ModuleType("app.sdk.events")
+    evt_mod.Event = Event
+    evt_mod.eventmanager = _EventManager()
+    monkeypatch.setitem(sys.modules, "app.sdk.events", evt_mod)
+
+    log_mod = types.ModuleType("app.sdk.logging")
+    log_mod.logger = _Logger()
+    monkeypatch.setitem(sys.modules, "app.sdk.logging", log_mod)
+
+    media_mod = types.ModuleType("app.sdk.media")
+    media_mod.resolve_media_identity = resolve_media_identity
+    monkeypatch.setitem(sys.modules, "app.sdk.media", media_mod)
+
+    plugin_mod = types.ModuleType("app.sdk.plugin")
+    plugin_mod._PluginBase = _PluginBase
+    monkeypatch.setitem(sys.modules, "app.sdk.plugin", plugin_mod)
+
+    svc_mod = types.ModuleType("app.sdk.services")
+    svc_mod.StorageHelper = _StorageHelper
+    monkeypatch.setitem(sys.modules, "app.sdk.services", svc_mod)
+
+    return state
+
+
+def _load_plugin(monkeypatch: pytest.MonkeyPatch):
+    state = _ensure_stub_host(monkeypatch)
+    mod = importlib.import_module("app.plugins.subtitleagentbridge")
+    plugin = mod.SubtitleAgentBridge()
+    plugin.init_plugin({"enabled": True, "host": "http://127.0.0.1:8178", "periodic_enabled": False})
+    return mod, plugin, state
+
+
+def test_metadata_and_version_sync(monkeypatch: pytest.MonkeyPatch) -> None:
+    _mod, plugin, _state = _load_plugin(monkeypatch)
+    pkg_v3 = json.loads((REPO_ROOT / "package.v3.json").read_text(encoding="utf-8"))["SubtitleAgentBridge"]
+    pkg_v2 = json.loads((REPO_ROOT / "package.v2.json").read_text(encoding="utf-8"))["SubtitleAgentBridge"]
+    pkg_v1 = json.loads((REPO_ROOT / "package.json").read_text(encoding="utf-8"))["SubtitleAgentBridge"]
+
+    assert plugin.plugin_version == "1.0.0"
+    assert plugin.supports_storage_instances is True
+    assert pkg_v3["version"] == plugin.plugin_version
+    assert pkg_v3["system_version"] == ">=3.0.0"
+    assert list(pkg_v3["history"].keys())[0] == "v1.0.0"
+    assert pkg_v2.get("v3") is False
+    assert pkg_v1.get("v3") is False
+
+
+def test_api_contracts_and_apikey_optional(monkeypatch: pytest.MonkeyPatch) -> None:
+    _mod, plugin, state = _load_plugin(monkeypatch)
+    apis = {item["path"]: item for item in plugin.get_api()}
+
+    assert apis["/captcha_web"]["auth"] == "apikey"
+    assert apis["/captcha_web"]["response_class"] is HTMLResponse
+    assert 200 in apis["/captcha_web"]["responses"]
+    assert 404 in apis["/captcha_web"]["responses"]
+
+    for path in (
+        "/download_subtitle",
+        "/download_subtitle_async",
+        "/job_status",
+        "/notify_status",
+        "/submit_captcha",
+        "/backfill_directory",
+        "/debug_subtitle_presence",
+    ):
+        assert apis[path]["auth"] == "apikey"
+        assert "response_model" in apis[path]
+
+    # apikey=None is allowed (host verify_apikey validates X-API-KEY header)
+    ok_resp = plugin.notify_status(text="hello from v3")
+    assert ok_resp.success is True
+    assert state.posted_messages[-1]["title"] == "Subtitle Agent 状态"
+
+    # Explicit wrong apikey is still rejected
+    bad_resp = plugin.notify_status(text="nope", apikey="wrong")
+    assert bad_resp.success is False
+
+
+def test_transfer_complete_skips_music_and_remote_storage(monkeypatch: pytest.MonkeyPatch) -> None:
+    mod, plugin, state = _load_plugin(monkeypatch)
+    MediaType = sys.modules["app.schemas.types"].MediaType
+    Event = sys.modules["app.sdk.events"].Event
+
+    calls: list[str] = []
+    monkeypatch.setattr(
+        plugin,
+        "_SubtitleAgentBridge__download_for_media_file",
+        lambda **kw: (calls.append(kw["media_file"]) or (True, "ok.zh.srt")),
+    )
+    monkeypatch.setattr(
+        plugin,
+        "_SubtitleAgentBridge__skip_reason_for_media",
+        lambda *_args, **_kwargs: "",
+    )
+
+    # 1. Music transfer skipped
+    plugin.download_on_transfer_complete(
+        Event(
+            event_data={
+                "mediainfo": SimpleNamespace(type=MediaType.MUSIC, title="Song"),
+                "transferinfo": SimpleNamespace(
+                    file_list_new=["/music/a.flac"],
+                    target_item=SimpleNamespace(storage="local"),
+                    target_diritem=None,
+                ),
+            }
+        )
+    )
+    assert calls == []
+
+    # 2. Remote storage instance skipped
+    state.storages["u115_acct_2"] = SimpleNamespace(id="u115_acct_2", type="u115")
+    plugin.download_on_transfer_complete(
+        Event(
+            event_data={
+                "mediainfo": SimpleNamespace(type=MediaType.MOVIE, title="Movie"),
+                "transferinfo": SimpleNamespace(
+                    file_list_new=["/movies/a.mkv"],
+                    target_item=SimpleNamespace(storage="u115_acct_2"),
+                    target_diritem=None,
+                ),
+            }
+        )
+    )
+    assert calls == []
+
+    # 3. Unknown storage ID fails closed (skipped)
+    plugin.download_on_transfer_complete(
+        Event(
+            event_data={
+                "mediainfo": SimpleNamespace(type=MediaType.MOVIE, title="Movie"),
+                "transferinfo": SimpleNamespace(
+                    file_list_new=["/movies/b.mkv"],
+                    target_item=SimpleNamespace(storage="deleted-storage-id"),
+                    target_diritem=None,
+                ),
+            }
+        )
+    )
+    assert calls == []
+
+    # 4. Multi-instance local storage proceeds
+    state.storages["local_nas_1"] = SimpleNamespace(id="local_nas_1", type="local")
+    plugin.download_on_transfer_complete(
+        Event(
+            event_data={
+                "mediainfo": SimpleNamespace(type=MediaType.MOVIE, title="Local Movie"),
+                "transferinfo": SimpleNamespace(
+                    file_list_new=["/media/movies/local.mkv"],
+                    target_item=SimpleNamespace(storage="local_nas_1"),
+                    target_diritem=None,
+                ),
+            }
+        )
+    )
+    assert calls == ["/media/movies/local.mkv"]
+
+
+def test_build_search_payload_unified_identity(monkeypatch: pytest.MonkeyPatch) -> None:
+    _mod, plugin, _state = _load_plugin(monkeypatch)
+    MediaSource = sys.modules["app.schemas.types"].MediaSource
+    MediaType = sys.modules["app.schemas.types"].MediaType
+
+    tmdb_media = SimpleNamespace(
+        title="Dune",
+        type=MediaType.MOVIE,
+        year="2021",
+        season=None,
+        media_source=MediaSource.TMDB,
+        media_id="438631",
+        tmdb_id=None,
+        imdb_id=None,
+    )
+    payload_tmdb = plugin._SubtitleAgentBridge__build_search_payload(tmdb_media, None)
+    assert payload_tmdb["tmdbid"] == 438631
+    assert payload_tmdb["imdbid"] is None
+
+    imdb_media = SimpleNamespace(
+        title="Dune",
+        type=MediaType.MOVIE,
+        year="2021",
+        season=None,
+        media_source=MediaSource.IMDb,
+        media_id="tt1160419",
+        tmdb_id=None,
+        imdb_id=None,
+    )
+    payload_imdb = plugin._SubtitleAgentBridge__build_search_payload(imdb_media, None)
+    assert payload_imdb["imdbid"] == "tt1160419"
+    assert payload_imdb["tmdbid"] is None
+
+
+def test_message_context_separates_channel_and_source(monkeypatch: pytest.MonkeyPatch) -> None:
+    _mod, plugin, state = _load_plugin(monkeypatch)
+    MessageType = sys.modules["app.schemas.types"].MessageType
+    NotificationChannel = sys.modules["app.schemas.types"].NotificationChannel
+
+    # Arbitrary source must not leak into channel
+    ctx = plugin._SubtitleAgentBridge__extract_message_context(
+        {"source": "telegram-bot-main", "userid": "123"}
+    )
+    plugin._SubtitleAgentBridge__post_message_to_context(
+        title="Test",
+        text="Body",
+        message_context=ctx,
+    )
+    sent = state.posted_messages[-1]
+    assert sent["mtype"] == MessageType.Plugin
+    assert "channel" not in sent
+    assert sent["source"] == "telegram-bot-main"
+    assert sent["userid"] == "123"
+
+    # Valid channel string normalizes to NotificationChannel enum
+    ctx2 = plugin._SubtitleAgentBridge__extract_message_context(
+        {"channel": "telegram", "source": "tg-1", "userid": "456"}
+    )
+    plugin._SubtitleAgentBridge__post_message_to_context(
+        title="Test2",
+        text="Body2",
+        message_context=ctx2,
+    )
+    sent2 = state.posted_messages[-1]
+    assert sent2["channel"] == NotificationChannel.Telegram
+    assert sent2["source"] == "tg-1"
+
+    # close() delegates cleanly to stop_service()
+    plugin.close()

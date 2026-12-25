@@ -2,7 +2,7 @@
 
 `SubtitleAgentBridge` 是用于对接 `moviepilot-subtitle-agent` 的 MoviePilot 插件。
 
-> 当前文档对应版本：`v0.5.63`
+> 当前文档对应版本：V3 `v1.0.0`（最低要求 MoviePilot `>=3.0.0`）；V2 `v0.5.63`
 
 ## 插件作用
 
@@ -13,9 +13,11 @@
 
 ## 仓库结构
 
-- `plugins.v2/subtitleagentbridge/__init__.py`
-- `package.v2.json`
-- `package.json`
+- `plugins.v3/subtitleagentbridge/__init__.py`（MoviePilot V3 专用实现）
+- `package.v3.json`（MoviePilot V3 插件索引）
+- `plugins.v2/subtitleagentbridge/__init__.py`（MoviePilot V2 保留实现）
+- `package.v2.json`、`package.json`（V2/历史索引，已标记 `"v3": false`）
+- `tests/v3/subtitleagentbridge/`（V3 单元测试）
 
 ## 安装方式
 
@@ -77,9 +79,10 @@
 - `/api/v1/plugin/SubtitleAgentBridge/backfill_directory`
 - `/api/v1/plugin/SubtitleAgentBridge/submit_captcha`
 
-必填参数：
+鉴权方式：
 
-- `apikey`（MoviePilot 的 API_TOKEN）
+- MoviePilot V3：支持 `X-API-KEY` 请求头或查询参数 `apikey`（由宿主 `verify_apikey` 统一校验，接口同时兼容旧版 `?apikey=<API_TOKEN>` 调用）。
+- MoviePilot V2：使用必填查询参数 `apikey`（MoviePilot 的 `API_TOKEN`）。
 
 ## 文档脱敏说明
 
@@ -217,6 +220,8 @@ curl -G "http://<moviepilot-host>:5010/api/v1/plugin/SubtitleAgentBridge/backfil
 
 ## 版本说明（近期）
 
+- `v1.0.0`：新增 MoviePilot V3 专用实现（`plugins.v3/` + `package.v3.json`，`system_version >= 3.0.0`）：迁移至 `app.sdk` 公开接口与 `MessageType` / `NotificationChannel` 契约，支持统一媒体身份解析、多存储实例本地校验、跳过音乐入库事件及 V3 API 响应/鉴权模型适配；保留 V2 实现（`v0.5.63`）不变。
+- `v0.5.63`：修复压缩包解压工具识别：新增兼容 `7za`/`7zr`（Synology 常见命令名）。
 - `v0.5.62`：新增手动导入整季字幕包能力：支持 `/sub import`（含 `/sub mp`）从收件箱导入 `zip/rar/7z`，并按 `SxxEyy` 自动匹配写入对应剧集。
 - `v0.5.61`：优化 `/sub scan` 关键词过滤：按“文件名 + 目录路径 + 解析标题”联合匹配关键词，减少返回无关剧集信息。
 - `v0.5.60`：修复“需手动处理字幕”通知缺少 TG 可点链接：非验证码失败时，通知自动附上最多 2 个候选手动链接（优先 `page_link`，其次下载链接）。

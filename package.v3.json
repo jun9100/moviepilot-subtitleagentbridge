@@ -1,0 +1,16 @@
+{
+  "SubtitleAgentBridge": {
+    "name": "Subtitle Agent Bridge",
+    "description": "调用外部 MoviePilot Subtitle Agent 自动检索并下载字幕。",
+    "labels": "字幕,MoviePilot,自动化",
+    "version": "1.0.0",
+    "icon": "Moviepilot_A.png",
+    "author": "jun9100",
+    "level": 1,
+    "system_version": ">=3.0.0",
+    "release": false,
+    "history": {
+      "v1.0.0": "新增 MoviePilot V3 专用实现：迁移至 app.sdk 公开接口与 MessageType/NotificationChannel 契约，支持统一媒体身份解析、多存储实例本地校验、跳过音乐入库事件及 V3 API 响应/鉴权模型适配。"
+    }
+  }
+}
