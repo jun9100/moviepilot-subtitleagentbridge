@@ -4396,8 +4396,10 @@ class SubtitleAgentBridge(_PluginBase):
 
         if not isinstance(task_data, dict):
             return (
-                "<!doctype html><html><head><meta charset='utf-8'><meta name='referrer' content='no-referrer'><title>Subtitle Agent 验证码</title></head>"
-                "<body style='font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;padding:20px;'>"
+                "<!doctype html><html><head><meta charset='utf-8'>"
+                "<meta name='viewport' content='width=device-width, initial-scale=1'>"
+                "<meta name='referrer' content='no-referrer'><title>Subtitle Agent 验证码</title></head>"
+                "<body style='font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;padding:20px;max-width:720px;margin:0 auto;'>"
                 "<h2 style='margin:0 0 12px;'>Subtitle Agent 验证码</h2>"
                 f"{result_block or '<p>验证码任务不存在或已过期。</p>'}"
                 "</body></html>"
