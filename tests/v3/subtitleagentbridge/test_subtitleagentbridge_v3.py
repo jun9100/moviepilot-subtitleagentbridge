@@ -17,7 +17,7 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 V3_PLUGINS_ROOT = REPO_ROOT / "plugins.v3"
 
 
-def _ensure_stub_host(monkeypatch: pytest.MonkeyPatch, tmp_path: Optional[Path] = None) -> SimpleNamespace:
+def _ensure_stub_host(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> SimpleNamespace:
     """Register minimal MoviePilot V3 SDK stubs and load plugin under app.plugins namespace."""
     for name in list(sys.modules):
         if name == "app.plugins.subtitleagentbridge" or name.startswith("app.plugins.subtitleagentbridge."):
@@ -115,7 +115,7 @@ def _ensure_stub_host(monkeypatch: pytest.MonkeyPatch, tmp_path: Optional[Path] 
             return self._data.get(key)
 
         def get_data_path(self) -> Path:
-            return tmp_path if tmp_path is not None else Path(".")
+            return tmp_path
 
         def post_message(self, **kwargs: Any) -> None:
             state.posted_messages.append(kwargs)
@@ -178,7 +178,7 @@ def _ensure_stub_host(monkeypatch: pytest.MonkeyPatch, tmp_path: Optional[Path] 
     return state
 
 
-def _load_plugin(monkeypatch: pytest.MonkeyPatch, tmp_path: Optional[Path] = None):
+def _load_plugin(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     state = _ensure_stub_host(monkeypatch, tmp_path=tmp_path)
     mod = importlib.import_module("app.plugins.subtitleagentbridge")
     plugin = mod.SubtitleAgentBridge()
@@ -186,8 +186,8 @@ def _load_plugin(monkeypatch: pytest.MonkeyPatch, tmp_path: Optional[Path] = Non
     return mod, plugin, state
 
 
-def test_metadata_and_version_sync(monkeypatch: pytest.MonkeyPatch) -> None:
-    _mod, plugin, _state = _load_plugin(monkeypatch)
+def test_metadata_and_version_sync(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _mod, plugin, _state = _load_plugin(monkeypatch, tmp_path=tmp_path)
     pkg_v3 = json.loads((REPO_ROOT / "package.v3.json").read_text(encoding="utf-8"))["SubtitleAgentBridge"]
     pkg_v2 = json.loads((REPO_ROOT / "package.v2.json").read_text(encoding="utf-8"))["SubtitleAgentBridge"]
     pkg_v1 = json.loads((REPO_ROOT / "package.json").read_text(encoding="utf-8"))["SubtitleAgentBridge"]
@@ -201,8 +201,8 @@ def test_metadata_and_version_sync(monkeypatch: pytest.MonkeyPatch) -> None:
     assert pkg_v1.get("v3") is False
 
 
-def test_api_contracts_and_apikey_optional(monkeypatch: pytest.MonkeyPatch) -> None:
-    _mod, plugin, state = _load_plugin(monkeypatch)
+def test_api_contracts_and_apikey_optional(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _mod, plugin, state = _load_plugin(monkeypatch, tmp_path=tmp_path)
     apis = {item["path"]: item for item in plugin.get_api()}
 
     assert apis["/captcha_web"]["allow_anonymous"] is True
@@ -282,18 +282,19 @@ def test_captcha_web_security_hardening(monkeypatch: pytest.MonkeyPatch, tmp_pat
     assert "javascript:" not in body
     assert "data:text/html" not in body
 
-    # 4. Safe https URLs are preserved with &_ts= when query already exists and rel=noopener noreferrer
+    # 4. Safe https URLs preserve query + #fragment and place _ts= before #fragment
     html = plugin._SubtitleAgentBridge__render_captcha_web_html(
         task_data={
             "token": valid_token,
             "media_name": "Safe Movie",
             "captcha_task_id": "t1",
             "target_file": "/media/safe.mkv",
-            "image_url": "https://example.com/cap?id=1",
+            "image_url": "https://example.com/cap?id=1#frag",
             "detail_url": "https://example.com/sub/123",
         }
     )
     assert "https://example.com/cap?id=1&amp;_ts=" in html
+    assert "#frag'" in html
     assert "rel='noopener noreferrer' referrerpolicy='no-referrer'" in html
 
     # 5. Unknown token returns 404 even if a valid task_id is also supplied
@@ -308,6 +309,10 @@ def test_captcha_web_security_hardening(monkeypatch: pytest.MonkeyPatch, tmp_pat
     plugin._runtime_web_base_url = ""
     assert plugin.captcha_web(request=spoof_req).status_code == 401
     assert plugin._runtime_web_base_url == ""
+    assert plugin.captcha_web(apikey="wrong-key", request=spoof_req).status_code == 401
+    assert plugin._runtime_web_base_url == ""
+    assert plugin.captcha_web(apikey=state.api_token, task_id="missing", request=spoof_req).status_code == 404
+    assert plugin._runtime_web_base_url == ""
     assert plugin.captcha_web(token="deadbeef", request=spoof_req).status_code == 404
     assert plugin._runtime_web_base_url == ""
 
@@ -317,8 +322,8 @@ def test_captcha_web_security_hardening(monkeypatch: pytest.MonkeyPatch, tmp_pat
     assert plugin.notify_status(text="hi", apikey="测试密钥").success is False
 
 
-def test_transfer_complete_skips_music_and_remote_storage(monkeypatch: pytest.MonkeyPatch) -> None:
-    mod, plugin, state = _load_plugin(monkeypatch)
+def test_transfer_complete_skips_music_and_remote_storage(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    mod, plugin, state = _load_plugin(monkeypatch, tmp_path=tmp_path)
     MediaType = sys.modules["app.schemas.types"].MediaType
     Event = sys.modules["app.sdk.events"].Event
 
@@ -397,8 +402,8 @@ def test_transfer_complete_skips_music_and_remote_storage(monkeypatch: pytest.Mo
     assert calls == ["/media/movies/local.mkv"]
 
 
-def test_build_search_payload_unified_identity(monkeypatch: pytest.MonkeyPatch) -> None:
-    _mod, plugin, _state = _load_plugin(monkeypatch)
+def test_build_search_payload_unified_identity(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _mod, plugin, _state = _load_plugin(monkeypatch, tmp_path=tmp_path)
     MediaSource = sys.modules["app.schemas.types"].MediaSource
     MediaType = sys.modules["app.schemas.types"].MediaType
 
@@ -431,8 +436,8 @@ def test_build_search_payload_unified_identity(monkeypatch: pytest.MonkeyPatch) 
     assert payload_imdb["tmdbid"] is None
 
 
-def test_message_context_separates_channel_and_source(monkeypatch: pytest.MonkeyPatch) -> None:
-    _mod, plugin, state = _load_plugin(monkeypatch)
+def test_message_context_separates_channel_and_source(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _mod, plugin, state = _load_plugin(monkeypatch, tmp_path=tmp_path)
     MessageType = sys.modules["app.schemas.types"].MessageType
     NotificationChannel = sys.modules["app.schemas.types"].NotificationChannel
 

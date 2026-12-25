@@ -15,7 +15,7 @@ from difflib import SequenceMatcher
 from html import escape
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 from urllib.request import Request, urlopen
 from uuid import uuid4
 
@@ -4323,7 +4323,7 @@ class SubtitleAgentBridge(_PluginBase):
                 return str(task_id or "").strip().lower()
         return ""
 
-    def __captcha_task_view_data(self, *, task_id: str, task: Optional[dict], apikey: str = "") -> Optional[dict]:
+    def __captcha_task_view_data(self, *, task_id: str, task: Optional[dict]) -> Optional[dict]:
         if not isinstance(task, dict):
             return None
         normalized_task_id = str(task_id or "").strip().lower()
@@ -4396,7 +4396,7 @@ class SubtitleAgentBridge(_PluginBase):
 
         if not isinstance(task_data, dict):
             return (
-                "<!doctype html><html><head><meta charset='utf-8'><title>Subtitle Agent 验证码</title></head>"
+                "<!doctype html><html><head><meta charset='utf-8'><meta name='referrer' content='no-referrer'><title>Subtitle Agent 验证码</title></head>"
                 "<body style='font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;padding:20px;'>"
                 "<h2 style='margin:0 0 12px;'>Subtitle Agent 验证码</h2>"
                 f"{result_block or '<p>验证码任务不存在或已过期。</p>'}"
@@ -4412,8 +4412,17 @@ class SubtitleAgentBridge(_PluginBase):
 
         image_block = ""
         if image_url:
-            sep = "&" if "?" in image_url else "?"
-            image_src = escape(f"{image_url}{sep}_ts={int(time.time())}")
+            parsed_img = urlsplit(image_url)
+            query_items = [(k, v) for k, v in parse_qsl(parsed_img.query, keep_blank_values=True) if k != "_ts"]
+            query_items.append(("_ts", str(int(time.time()))))
+            busted_img = urlunsplit((
+                parsed_img.scheme,
+                parsed_img.netloc,
+                parsed_img.path,
+                urlencode(query_items),
+                parsed_img.fragment,
+            ))
+            image_src = escape(busted_img)
             image_block = (
                 f"<img src='{image_src}' alt='captcha' referrerpolicy='no-referrer' "
                 "style='max-width:420px;width:100%;border:1px solid #e2e8f0;border-radius:8px;background:#fff;'/>"
