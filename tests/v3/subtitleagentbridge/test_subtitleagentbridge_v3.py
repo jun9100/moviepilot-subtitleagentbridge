@@ -192,11 +192,11 @@ def test_metadata_and_version_sync(monkeypatch: pytest.MonkeyPatch, tmp_path: Pa
     pkg_v2 = json.loads((REPO_ROOT / "package.v2.json").read_text(encoding="utf-8"))["SubtitleAgentBridge"]
     pkg_v1 = json.loads((REPO_ROOT / "package.json").read_text(encoding="utf-8"))["SubtitleAgentBridge"]
 
-    assert plugin.plugin_version == "1.0.0"
+    assert plugin.plugin_version == "1.0.1"
     assert plugin.supports_storage_instances is True
     assert pkg_v3["version"] == plugin.plugin_version
     assert pkg_v3["system_version"] == ">=3.0.0"
-    assert list(pkg_v3["history"].keys())[0] == "v1.0.0"
+    assert list(pkg_v3["history"].keys())[0] == "v1.0.1"
     assert pkg_v2.get("v3") is False
     assert pkg_v1.get("v3") is False
 
