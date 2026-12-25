@@ -300,6 +300,22 @@ def test_captcha_web_security_hardening(monkeypatch: pytest.MonkeyPatch, tmp_pat
     miss = plugin.captcha_web(token="deadbeef", task_id="t1")
     assert miss.status_code == 404
 
+    # 6. Spoofed Host header on unauthenticated/404 requests must NOT poison _runtime_web_base_url
+    spoof_req = SimpleNamespace(
+        headers={"host": "evil.example"},
+        url=SimpleNamespace(scheme="http"),
+    )
+    plugin._runtime_web_base_url = ""
+    assert plugin.captcha_web(request=spoof_req).status_code == 401
+    assert plugin._runtime_web_base_url == ""
+    assert plugin.captcha_web(token="deadbeef", request=spoof_req).status_code == 404
+    assert plugin._runtime_web_base_url == ""
+
+    # 7. Non-ASCII token / apikey must be cleanly rejected (no TypeError)
+    assert plugin.captcha_web(token="测试验证码").status_code == 404
+    assert plugin.captcha_web(apikey="测试密钥").status_code == 401
+    assert plugin.notify_status(text="hi", apikey="测试密钥").success is False
+
 
 def test_transfer_complete_skips_music_and_remote_storage(monkeypatch: pytest.MonkeyPatch) -> None:
     mod, plugin, state = _load_plugin(monkeypatch)
