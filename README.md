@@ -2,7 +2,7 @@
 
 `SubtitleAgentBridge` 是用于对接 `moviepilot-subtitle-agent` 的 MoviePilot 插件。
 
-> 当前文档对应版本：V3 `v1.0.0`（最低要求 MoviePilot `>=3.0.0`）；V2 `v0.5.63`
+> 当前文档对应版本：V3 `v1.0.1`（最低要求 MoviePilot `>=3.0.0`）；V2 `v0.5.63`
 
 ## 插件作用
 
