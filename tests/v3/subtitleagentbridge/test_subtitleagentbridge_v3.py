@@ -247,6 +247,7 @@ def test_captcha_web_security_hardening(monkeypatch: pytest.MonkeyPatch, tmp_pat
     assert unauth.headers.get("referrer-policy") == "no-referrer"
     unauth_body = unauth.body.decode("utf-8")
     assert state.api_token not in unauth_body
+    assert "<meta name='viewport' content='width=device-width, initial-scale=1'>" in unauth_body
     assert "<meta name='referrer' content='no-referrer'>" in unauth_body
 
     # 2. Generated link never includes API_TOKEN
@@ -324,7 +325,9 @@ def test_captcha_web_security_hardening(monkeypatch: pytest.MonkeyPatch, tmp_pat
     # 5. Unknown token returns 404 even if a valid task_id is also supplied
     miss = plugin.captcha_web(token="deadbeef", task_id="t1")
     assert miss.status_code == 404
-    assert "<meta name='referrer' content='no-referrer'>" in miss.body.decode("utf-8")
+    miss_body = miss.body.decode("utf-8")
+    assert "<meta name='viewport' content='width=device-width, initial-scale=1'>" in miss_body
+    assert "<meta name='referrer' content='no-referrer'>" in miss_body
 
     # 6. Spoofed Host header on unauthenticated/404 requests must NOT poison _runtime_web_base_url
     spoof_req = SimpleNamespace(
