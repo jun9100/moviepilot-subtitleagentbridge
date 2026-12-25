@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import hmac
 import json
 import re
+import secrets
 import shutil
 import subprocess
 import tempfile
@@ -13,7 +15,7 @@ from difflib import SequenceMatcher
 from html import escape
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 from urllib.request import Request, urlopen
 from uuid import uuid4
 
@@ -363,14 +365,15 @@ class SubtitleAgentBridge(_PluginBase):
                 "path": "/captcha_web",
                 "endpoint": self.captcha_web,
                 "methods": ["GET"],
-                "auth": "apikey",
+                "allow_anonymous": True,
                 "response_class": HTMLResponse,
                 "responses": {
                     200: {"content": {"text/html": {}}},
+                    401: {"content": {"text/html": {}}},
                     404: {"content": {"text/html": {}}},
                 },
                 "summary": "验证码网页回填",
-                "description": "打开网页查看最新验证码并提交，无需在TG手动输入命令。",
+                "description": "凭短期 web_token 或 API Key 打开网页查看最新验证码并提交，无需在TG手动输入命令。",
             },
             {
                 "path": "/backfill_directory",
@@ -447,7 +450,7 @@ class SubtitleAgentBridge(_PluginBase):
                                         "props": {
                                             "model": "web_base_url",
                                             "label": "网页回填基地址(可选)",
-                                            "placeholder": "http://192.168.12.4:5010",
+                                            "placeholder": "http://<moviepilot-host>:5010",
                                         },
                                     }
                                 ],
@@ -1349,9 +1352,9 @@ class SubtitleAgentBridge(_PluginBase):
         title: str,
         apikey: Optional[str] = None,
         media_type: str = "movie",
-        year: int = None,
-        season: int = None,
-        episode: int = None,
+        year: Optional[int] = None,
+        season: Optional[int] = None,
+        episode: Optional[int] = None,
         target_file: str = "",
         languages: str = "",
         request: FastAPIRequest = None,
@@ -1360,7 +1363,7 @@ class SubtitleAgentBridge(_PluginBase):
         手动触发字幕下载，可由插件API调用：
         /api/v1/plugin/SubtitleAgentBridge/download_subtitle
         """
-        if apikey is not None and apikey != settings.API_TOKEN:
+        if apikey and not hmac.compare_digest(str(apikey), str(settings.API_TOKEN or "")):
             return Response(success=False, message="API密钥错误")
         self.__remember_web_base_url(request)
 
@@ -1508,14 +1511,14 @@ class SubtitleAgentBridge(_PluginBase):
         title: str,
         apikey: Optional[str] = None,
         media_type: str = "movie",
-        year: int = None,
-        season: int = None,
-        episode: int = None,
+        year: Optional[int] = None,
+        season: Optional[int] = None,
+        episode: Optional[int] = None,
         target_file: str = "",
         languages: str = "",
         request: FastAPIRequest = None,
     ) -> Response:
-        if apikey is not None and apikey != settings.API_TOKEN:
+        if apikey and not hmac.compare_digest(str(apikey), str(settings.API_TOKEN or "")):
             return Response(success=False, message="API密钥错误")
         self.__remember_web_base_url(request)
 
@@ -1581,7 +1584,7 @@ class SubtitleAgentBridge(_PluginBase):
         )
 
     def job_status(self, apikey: Optional[str] = None, job_id: str = "") -> Response:
-        if apikey is not None and apikey != settings.API_TOKEN:
+        if apikey and not hmac.compare_digest(str(apikey), str(settings.API_TOKEN or "")):
             return Response(success=False, message="API密钥错误")
 
         self.__cleanup_manual_jobs()
@@ -1598,7 +1601,7 @@ class SubtitleAgentBridge(_PluginBase):
         return Response(success=True, message="ok", data={"total": len(entries), "jobs": entries[:30]})
 
     def notify_status(self, apikey: Optional[str] = None, text: str = "", title: str = "Subtitle Agent 状态") -> Response:
-        if apikey is not None and apikey != settings.API_TOKEN:
+        if apikey and not hmac.compare_digest(str(apikey), str(settings.API_TOKEN or "")):
             return Response(success=False, message="API密钥错误")
 
         body = str(text or "").strip()
@@ -1768,7 +1771,7 @@ class SubtitleAgentBridge(_PluginBase):
                 )
 
     def submit_captcha(self, task_id: str, code: str, apikey: Optional[str] = None, request: FastAPIRequest = None) -> Response:
-        if apikey is not None and apikey != settings.API_TOKEN:
+        if apikey and not hmac.compare_digest(str(apikey), str(settings.API_TOKEN or "")):
             return Response(success=False, message="API密钥错误")
         self.__remember_web_base_url(request)
         return self.__submit_captcha_task(task_id=task_id, code=code)
@@ -1779,14 +1782,38 @@ class SubtitleAgentBridge(_PluginBase):
         task_id: str = "",
         code: str = "",
         action: str = "",
-        apikey: str = "",
+        apikey: Optional[str] = None,
         request: FastAPIRequest = None,
     ) -> HTMLResponse:
+        sec_headers = {
+            "Cache-Control": "no-store",
+            "Referrer-Policy": "no-referrer",
+        }
         self.__remember_web_base_url(request)
         normalized_token = str(token or "").strip().lower()
-        normalized_task_id = str(task_id or "").strip().lower()
-        if not normalized_task_id and normalized_token:
+        header_key = ""
+        if request is not None:
+            try:
+                header_key = str((request.headers or {}).get("x-api-key") or "").strip()
+            except Exception:
+                header_key = ""
+        provided_key = header_key or str(apikey or "").strip()
+        expected_key = str(getattr(settings, "API_TOKEN", "") or "")
+        has_valid_apikey = bool(
+            provided_key and expected_key and hmac.compare_digest(provided_key, expected_key)
+        )
+
+        if normalized_token:
             normalized_task_id = self.__find_captcha_task_id_by_web_token(normalized_token)
+        else:
+            if not has_valid_apikey:
+                html = self.__render_captcha_web_html(
+                    task_data=None,
+                    result_text="未授权访问，请通过通知中的验证码链接打开页面。",
+                    result_ok=False,
+                )
+                return HTMLResponse(content=html, status_code=401, headers=sec_headers)
+            normalized_task_id = str(task_id or "").strip().lower()
 
         tasks = self.__load_captcha_tasks()
         task = tasks.get(normalized_task_id) if normalized_task_id else None
@@ -1796,7 +1823,7 @@ class SubtitleAgentBridge(_PluginBase):
                 result_text="验证码任务不存在或已过期，请回到 Telegram 获取最新通知。",
                 result_ok=False,
             )
-            return HTMLResponse(content=html, status_code=404)
+            return HTMLResponse(content=html, status_code=404, headers=sec_headers)
 
         result: Optional[Response] = None
         normalized_action = str(action or "").strip().lower()
@@ -1812,7 +1839,6 @@ class SubtitleAgentBridge(_PluginBase):
             self.__captcha_task_view_data(
                 task_id=normalized_task_id,
                 task=latest_task,
-                apikey=apikey,
             )
             if latest_task
             else None
@@ -1829,7 +1855,11 @@ class SubtitleAgentBridge(_PluginBase):
             result_text=result_text,
             result_ok=result_ok,
         )
-        return HTMLResponse(content=html, status_code=200 if view_data or result_ok else 404)
+        return HTMLResponse(
+            content=html,
+            status_code=200 if view_data or result_ok else 404,
+            headers=sec_headers,
+        )
 
     def backfill_directory(
         self,
@@ -1855,7 +1885,7 @@ class SubtitleAgentBridge(_PluginBase):
         API:
         /api/v1/plugin/SubtitleAgentBridge/backfill_directory
         """
-        if apikey is not None and apikey != settings.API_TOKEN:
+        if apikey and not hmac.compare_digest(str(apikey), str(settings.API_TOKEN or "")):
             return Response(success=False, message="API密钥错误")
         if not self._host:
             return Response(success=False, message="未配置 Subtitle Agent 地址")
@@ -2266,7 +2296,7 @@ class SubtitleAgentBridge(_PluginBase):
         调试某个媒体文件的字幕存在判定：
         /api/v1/plugin/SubtitleAgentBridge/debug_subtitle_presence
         """
-        if apikey is not None and apikey != settings.API_TOKEN:
+        if apikey and not hmac.compare_digest(str(apikey), str(settings.API_TOKEN or "")):
             return Response(success=False, message="API密钥错误")
         if not media_file:
             return Response(success=False, message="media_file 参数不能为空")
@@ -4238,7 +4268,7 @@ class SubtitleAgentBridge(_PluginBase):
                 if image_path:
                     task["image_path"] = image_path
                 task["image_available"] = bool(captcha_payload.get("image_available"))
-                task["web_token"] = str(task.get("web_token") or "").strip() or uuid4().hex
+                task["web_token"] = str(task.get("web_token") or "").strip() or secrets.token_hex(16)
                 task["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 self.__save_captcha_tasks(tasks)
                 task["task_id"] = task_id
@@ -4255,7 +4285,7 @@ class SubtitleAgentBridge(_PluginBase):
         task_id = uuid4().hex[:8]
         image_path = str(captcha_payload.get("image_path") or "").strip()
         image_available = bool(captcha_payload.get("image_available"))
-        web_token = uuid4().hex
+        web_token = secrets.token_hex(16)
         task = {
             "challenge_id": challenge_id,
             "media_name": media_name,
@@ -4290,7 +4320,8 @@ class SubtitleAgentBridge(_PluginBase):
         for task_id, payload in tasks.items():
             if not isinstance(payload, dict):
                 continue
-            if str(payload.get("web_token") or "").strip().lower() == normalized:
+            candidate = str(payload.get("web_token") or "").strip().lower()
+            if candidate and hmac.compare_digest(candidate, normalized):
                 return str(task_id or "").strip().lower()
         return ""
 
@@ -4300,7 +4331,7 @@ class SubtitleAgentBridge(_PluginBase):
         normalized_task_id = str(task_id or "").strip().lower()
         web_token = str(task.get("web_token") or "").strip()
         if not web_token and normalized_task_id:
-            web_token = uuid4().hex
+            web_token = secrets.token_hex(16)
             tasks = self.__load_captcha_tasks()
             existing = tasks.get(normalized_task_id)
             if isinstance(existing, dict):
@@ -4320,10 +4351,25 @@ class SubtitleAgentBridge(_PluginBase):
             "web_url": web_url,
             "reply_format": f"/subcap {normalized_task_id} 图中字母",
             "token": web_token,
-            "apikey": str(apikey or settings.API_TOKEN or ""),
             "media_name": str(task.get("media_name") or "").strip(),
             "target_file": str(task.get("target_file") or "").strip(),
         }
+
+    @staticmethod
+    def __sanitize_http_url(url: Any) -> str:
+        """仅允许不含控制字符或空白的 http/https 绝对 URL，防范 javascript:/data: XSS。"""
+        text = str(url or "").strip()
+        if not text:
+            return ""
+        if any(ch.isspace() or ord(ch) < 32 for ch in text):
+            return ""
+        try:
+            parsed = urlsplit(text)
+        except ValueError:
+            return ""
+        if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+            return ""
+        return text
 
     def __render_captcha_web_html(
         self,
@@ -4351,18 +4397,18 @@ class SubtitleAgentBridge(_PluginBase):
             )
 
         token = escape(str(task_data.get("token") or ""))
-        apikey = escape(str(task_data.get("apikey") or ""))
         media_name = escape(str(task_data.get("media_name") or "未知媒体"))
         task_id = escape(str(task_data.get("captcha_task_id") or ""))
-        image_url = str(task_data.get("image_url") or "").strip()
-        detail_url = str(task_data.get("detail_url") or "").strip()
+        image_url = self.__sanitize_http_url(task_data.get("image_url"))
+        detail_url = self.__sanitize_http_url(task_data.get("detail_url"))
         target_file = escape(str(task_data.get("target_file") or ""))
 
         image_block = ""
         if image_url:
-            image_src = escape(f"{image_url}?_ts={int(time.time())}")
+            sep = "&" if "?" in image_url else "?"
+            image_src = escape(f"{image_url}{sep}_ts={int(time.time())}")
             image_block = (
-                f"<img src='{image_src}' alt='captcha' "
+                f"<img src='{image_src}' alt='captcha' referrerpolicy='no-referrer' "
                 "style='max-width:420px;width:100%;border:1px solid #e2e8f0;border-radius:8px;background:#fff;'/>"
             )
         else:
@@ -4371,7 +4417,8 @@ class SubtitleAgentBridge(_PluginBase):
         detail_block = ""
         if detail_url:
             detail_block = (
-                f"<div style='margin-top:8px;'><a href='{escape(detail_url)}' target='_blank'>打开 SubHD 详情页查看验证码</a></div>"
+                f"<div style='margin-top:8px;'><a href='{escape(detail_url)}' target='_blank' "
+                "rel='noopener noreferrer' referrerpolicy='no-referrer'>打开 SubHD 详情页查看验证码</a></div>"
             )
 
         return f"""<!doctype html>
@@ -4379,6 +4426,7 @@ class SubtitleAgentBridge(_PluginBase):
 <head>
   <meta charset='utf-8'>
   <meta name='viewport' content='width=device-width, initial-scale=1'>
+  <meta name='referrer' content='no-referrer'>
   <title>Subtitle Agent 验证码回填</title>
 </head>
 <body style='font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;padding:18px;max-width:720px;margin:0 auto;'>
@@ -4392,14 +4440,12 @@ class SubtitleAgentBridge(_PluginBase):
   <div style='margin:14px 0;'>{image_block}{detail_block}</div>
   <form method='get' action='' style='display:flex;gap:8px;align-items:center;flex-wrap:wrap;'>
     <input type='hidden' name='token' value='{token}' />
-    <input type='hidden' name='apikey' value='{apikey}' />
     <input type='text' name='code' placeholder='输入验证码字母' autocomplete='off'
       style='flex:1;min-width:180px;padding:10px;border:1px solid #cbd5e1;border-radius:8px;' />
     <button type='submit' style='padding:10px 14px;border:0;border-radius:8px;background:#2563eb;color:#fff;'>提交验证码</button>
   </form>
   <form method='get' action='' style='margin-top:10px;'>
     <input type='hidden' name='token' value='{token}' />
-    <input type='hidden' name='apikey' value='{apikey}' />
     <input type='hidden' name='action' value='refresh' />
     <button type='submit' style='padding:9px 13px;border:1px solid #cbd5e1;border-radius:8px;background:#fff;'>刷新验证码</button>
   </form>
@@ -5740,7 +5786,8 @@ class SubtitleAgentBridge(_PluginBase):
         """判断目标存储引用是否指向本机文件系统（兼容 V3 多存储实例 ID）。"""
         if storage is None:
             return True
-        storage_ref = str(storage).strip()
+        raw_storage = getattr(storage, "value", storage)
+        storage_ref = str(raw_storage).strip()
         if not storage_ref or storage_ref.lower() == "local":
             return True
         try:
@@ -5921,7 +5968,7 @@ class SubtitleAgentBridge(_PluginBase):
         token = str(web_token or "").strip()
         if not token:
             return "/api/v1/plugin/SubtitleAgentBridge/captcha_web"
-        return f"/api/v1/plugin/SubtitleAgentBridge/captcha_web?token={token}&apikey={settings.API_TOKEN}"
+        return f"/api/v1/plugin/SubtitleAgentBridge/captcha_web?token={token}"
 
     def __remember_web_base_url(self, request: Optional[FastAPIRequest]) -> None:
         if self._web_base_url:

@@ -17,7 +17,7 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 V3_PLUGINS_ROOT = REPO_ROOT / "plugins.v3"
 
 
-def _ensure_stub_host(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+def _ensure_stub_host(monkeypatch: pytest.MonkeyPatch, tmp_path: Optional[Path] = None) -> SimpleNamespace:
     """Register minimal MoviePilot V3 SDK stubs and load plugin under app.plugins namespace."""
     for name in list(sys.modules):
         if name == "app.plugins.subtitleagentbridge" or name.startswith("app.plugins.subtitleagentbridge."):
@@ -115,7 +115,7 @@ def _ensure_stub_host(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
             return self._data.get(key)
 
         def get_data_path(self) -> Path:
-            return REPO_ROOT / ".pytest_tmp_data"
+            return tmp_path if tmp_path is not None else Path(".")
 
         def post_message(self, **kwargs: Any) -> None:
             state.posted_messages.append(kwargs)
@@ -178,8 +178,8 @@ def _ensure_stub_host(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     return state
 
 
-def _load_plugin(monkeypatch: pytest.MonkeyPatch):
-    state = _ensure_stub_host(monkeypatch)
+def _load_plugin(monkeypatch: pytest.MonkeyPatch, tmp_path: Optional[Path] = None):
+    state = _ensure_stub_host(monkeypatch, tmp_path=tmp_path)
     mod = importlib.import_module("app.plugins.subtitleagentbridge")
     plugin = mod.SubtitleAgentBridge()
     plugin.init_plugin({"enabled": True, "host": "http://127.0.0.1:8178", "periodic_enabled": False})
@@ -205,9 +205,11 @@ def test_api_contracts_and_apikey_optional(monkeypatch: pytest.MonkeyPatch) -> N
     _mod, plugin, state = _load_plugin(monkeypatch)
     apis = {item["path"]: item for item in plugin.get_api()}
 
-    assert apis["/captcha_web"]["auth"] == "apikey"
+    assert apis["/captcha_web"]["allow_anonymous"] is True
+    assert "auth" not in apis["/captcha_web"]
     assert apis["/captcha_web"]["response_class"] is HTMLResponse
     assert 200 in apis["/captcha_web"]["responses"]
+    assert 401 in apis["/captcha_web"]["responses"]
     assert 404 in apis["/captcha_web"]["responses"]
 
     for path in (
@@ -222,14 +224,81 @@ def test_api_contracts_and_apikey_optional(monkeypatch: pytest.MonkeyPatch) -> N
         assert apis[path]["auth"] == "apikey"
         assert "response_model" in apis[path]
 
-    # apikey=None is allowed (host verify_apikey validates X-API-KEY header)
+    # apikey=None and empty string "" are allowed (host verify_apikey validates X-API-KEY header)
     ok_resp = plugin.notify_status(text="hello from v3")
     assert ok_resp.success is True
     assert state.posted_messages[-1]["title"] == "Subtitle Agent 状态"
 
+    ok_empty = plugin.notify_status(text="hello empty apikey", apikey="")
+    assert ok_empty.success is True
+
     # Explicit wrong apikey is still rejected
     bad_resp = plugin.notify_status(text="nope", apikey="wrong")
     assert bad_resp.success is False
+
+
+def test_captcha_web_security_hardening(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    _mod, plugin, state = _load_plugin(monkeypatch, tmp_path=tmp_path)
+
+    # 1. Missing token and missing apikey -> 401 with security headers
+    unauth = plugin.captcha_web()
+    assert unauth.status_code == 401
+    assert unauth.headers.get("cache-control") == "no-store"
+    assert unauth.headers.get("referrer-policy") == "no-referrer"
+    assert state.api_token not in unauth.body.decode("utf-8")
+
+    # 2. Generated link never includes API_TOKEN
+    web_path = plugin._SubtitleAgentBridge__build_captcha_web_path("tok123")
+    assert "apikey=" not in web_path
+    assert state.api_token not in web_path
+    assert web_path.endswith("?token=tok123")
+
+    # 3. Valid web_token returns 200 HTML without API_TOKEN and strips unsafe URL schemes
+    from datetime import datetime
+
+    valid_token = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4"
+    plugin.save_data(
+        "captcha_tasks",
+        {
+            "t1": {
+                "challenge_id": "c1",
+                "web_token": valid_token,
+                "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "media_name": "Test Movie",
+                "target_file": "/media/test.mkv",
+                "image_path": "javascript:alert(1)",
+                "image_available": True,
+                "detail_url": "data:text/html,<script>alert(1)</script>",
+            }
+        },
+    )
+    ok_page = plugin.captcha_web(token=valid_token)
+    body = ok_page.body.decode("utf-8")
+    assert ok_page.status_code == 200
+    assert ok_page.headers.get("cache-control") == "no-store"
+    assert ok_page.headers.get("referrer-policy") == "no-referrer"
+    assert state.api_token not in body
+    assert "name='apikey'" not in body
+    assert "javascript:" not in body
+    assert "data:text/html" not in body
+
+    # 4. Safe https URLs are preserved with &_ts= when query already exists and rel=noopener noreferrer
+    html = plugin._SubtitleAgentBridge__render_captcha_web_html(
+        task_data={
+            "token": valid_token,
+            "media_name": "Safe Movie",
+            "captcha_task_id": "t1",
+            "target_file": "/media/safe.mkv",
+            "image_url": "https://example.com/cap?id=1",
+            "detail_url": "https://example.com/sub/123",
+        }
+    )
+    assert "https://example.com/cap?id=1&amp;_ts=" in html
+    assert "rel='noopener noreferrer' referrerpolicy='no-referrer'" in html
+
+    # 5. Unknown token returns 404 even if a valid task_id is also supplied
+    miss = plugin.captcha_web(token="deadbeef", task_id="t1")
+    assert miss.status_code == 404
 
 
 def test_transfer_complete_skips_music_and_remote_storage(monkeypatch: pytest.MonkeyPatch) -> None:
