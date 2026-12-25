@@ -245,7 +245,9 @@ def test_captcha_web_security_hardening(monkeypatch: pytest.MonkeyPatch, tmp_pat
     assert unauth.status_code == 401
     assert unauth.headers.get("cache-control") == "no-store"
     assert unauth.headers.get("referrer-policy") == "no-referrer"
-    assert state.api_token not in unauth.body.decode("utf-8")
+    unauth_body = unauth.body.decode("utf-8")
+    assert state.api_token not in unauth_body
+    assert "<meta name='referrer' content='no-referrer'>" in unauth_body
 
     # 2. Generated link never includes API_TOKEN
     web_path = plugin._SubtitleAgentBridge__build_captcha_web_path("tok123")
@@ -297,9 +299,32 @@ def test_captcha_web_security_hardening(monkeypatch: pytest.MonkeyPatch, tmp_pat
     assert "#frag'" in html
     assert "rel='noopener noreferrer' referrerpolicy='no-referrer'" in html
 
+    # 4b. Pre-existing _ts query param is replaced/deduplicated and fragment stays at the end
+    import re as _re
+
+    html_dedup = plugin._SubtitleAgentBridge__render_captcha_web_html(
+        task_data={
+            "token": valid_token,
+            "media_name": "Dedup Movie",
+            "captcha_task_id": "t1",
+            "target_file": "/media/dedup.mkv",
+            "image_url": "https://example.com/cap?id=1&_ts=1#frag",
+            "detail_url": "https://example.com/sub/123",
+        }
+    )
+    assert "https://example.com/cap?id=1&amp;_ts=" in html_dedup
+    assert "_ts=1#" not in html_dedup
+    assert "_ts=1&amp;" not in html_dedup
+    src_match = _re.search(r"src='(https://example\.com/cap[^']+)'", html_dedup)
+    assert src_match is not None
+    src_url = src_match.group(1)
+    assert src_url.count("_ts=") == 1
+    assert src_url.endswith("#frag")
+
     # 5. Unknown token returns 404 even if a valid task_id is also supplied
     miss = plugin.captcha_web(token="deadbeef", task_id="t1")
     assert miss.status_code == 404
+    assert "<meta name='referrer' content='no-referrer'>" in miss.body.decode("utf-8")
 
     # 6. Spoofed Host header on unauthenticated/404 requests must NOT poison _runtime_web_base_url
     spoof_req = SimpleNamespace(
