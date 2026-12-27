@@ -192,11 +192,11 @@ def test_metadata_and_version_sync(monkeypatch: pytest.MonkeyPatch, tmp_path: Pa
     pkg_v2 = json.loads((REPO_ROOT / "package.v2.json").read_text(encoding="utf-8"))["SubtitleAgentBridge"]
     pkg_v1 = json.loads((REPO_ROOT / "package.json").read_text(encoding="utf-8"))["SubtitleAgentBridge"]
 
-    assert plugin.plugin_version == "1.0.1"
+    assert plugin.plugin_version == "1.1.0"
     assert plugin.supports_storage_instances is True
     assert pkg_v3["version"] == plugin.plugin_version
     assert pkg_v3["system_version"] == ">=3.0.0"
-    assert list(pkg_v3["history"].keys())[0] == "v1.0.1"
+    assert list(pkg_v3["history"].keys())[:2] == ["v1.1.0", "v1.0.1"]
     assert pkg_v2.get("v3") is False
     assert pkg_v1.get("v3") is False
 
@@ -499,3 +499,241 @@ def test_message_context_separates_channel_and_source(monkeypatch: pytest.Monkey
 
     # close() delegates cleanly to stop_service()
     plugin.close()
+
+
+def test_dashboard_widgets_notifications_and_agent_tools(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import asyncio
+    import re
+    from dataclasses import dataclass
+    from datetime import datetime
+    from typing import ClassVar
+
+    _mod, plugin, state = _load_plugin(monkeypatch, tmp_path=tmp_path)
+    try:
+        secret_web_token = "super-secret-web-token-999"
+        plugin.save_data(
+            "last_result",
+            {
+                "time": "2026-12-27 08:00:00",
+                "total": 10,
+                "success": 4,
+                "skipped": 5,
+                "excluded": 1,
+                "failed": 0,
+            },
+        )
+        plugin.save_data(
+            "captcha_tasks",
+            {
+                "cap1": {
+                    "challenge_id": "ch1",
+                    "web_token": secret_web_token,
+                    "media_name": "Dune (2021)",
+                    "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                }
+            },
+        )
+
+        # Dashboard
+        meta = plugin.get_dashboard_meta()
+        assert meta == [{"key": "overview", "name": "Subtitle Agent 状态"}]
+        assert plugin.get_dashboard(key="unknown", user_agent="TestUA") is None
+        dash = plugin.get_dashboard(key="overview", user_agent="TestUA")
+        assert dash is not None and len(dash) == 3
+        cols, attrs, elements = dash
+        assert cols["cols"] == 12
+        assert attrs["refresh"] == 60
+        assert isinstance(elements, list) and elements
+        dash_json = json.dumps(dash, ensure_ascii=False)
+        assert state.api_token not in dash_json
+        assert secret_web_token not in dash_json
+
+        # Desktop widgets
+        widgets = plugin.get_widgets()
+        assert len(widgets) == 1 and widgets[0]["key"] == "overview"
+        assert plugin.get_widget_data("unknown") is None
+        wdata = plugin.get_widget_data("overview")
+        assert wdata is not None
+        allowed_tones = {"default", "primary", "secondary", "muted", "accent", "success", "warning", "danger"}
+        assert len(wdata["metrics"]) <= 8
+        for m in wdata["metrics"]:
+            assert m["value"]
+            assert m["tone"] in allowed_tones
+        assert len(wdata["items"]) <= 6
+        wjson = json.dumps(wdata, ensure_ascii=False)
+        assert state.api_token not in wjson
+        assert secret_web_token not in wjson
+
+        # Declarative notification types (works even when plugin is disabled)
+        msg_mod = types.ModuleType("app.schemas.message")
+
+        @dataclass
+        class _PluginNotificationSample:
+            title: str
+            text: str | None = None
+
+        @dataclass
+        class _PluginNotificationType:
+            type: str
+            name: str
+            description: str | None = None
+            sample: _PluginNotificationSample | None = None
+
+        msg_mod.PluginNotificationSample = _PluginNotificationSample
+        msg_mod.PluginNotificationType = _PluginNotificationType
+        monkeypatch.setitem(sys.modules, "app.schemas.message", msg_mod)
+
+        plugin._enabled = False
+        ntypes = plugin.get_notification_types()
+        assert ntypes is not None and len(ntypes) == 3
+        for item in ntypes:
+            assert re.fullmatch(r"[a-z][a-z0-9_]{0,31}", item.type)
+        plugin._SubtitleAgentBridge__post_message_to_context(
+            title="Notice",
+            text="Body",
+            message_context={"source": "tg"},
+            notice_type="subtitle_downloaded",
+        )
+        assert state.posted_messages[-1]["notice_type"] == "subtitle_downloaded"
+        plugin._enabled = True
+
+        # Missing app.agent.tools.base returns [] gracefully
+        monkeypatch.delitem(sys.modules, "app.agent.tools.base", raising=False)
+        assert plugin.get_agent_tools() == []
+
+        # Stubbed MoviePilotTool (Pydantic v2 BaseModel)
+        agent_pkg = types.ModuleType("app.agent")
+        agent_pkg.__path__ = []
+        tools_pkg = types.ModuleType("app.agent.tools")
+        tools_pkg.__path__ = []
+        base_mod = types.ModuleType("app.agent.tools.base")
+
+        class _FakeMoviePilotTool(BaseModel):
+            name: str = ""
+            description: str = ""
+            tags: list[str] = []
+            require_admin: bool = False
+            args_schema: Any = None
+            required_channel_scopes: ClassVar[tuple[str, ...]] = ()
+
+            def __init__(self, session_id: str, user_id: str, **kwargs: Any) -> None:
+                super().__init__(**kwargs)
+
+            @staticmethod
+            async def run_blocking(_bucket: str, func: Any, *args: Any, **kwargs: Any) -> Any:
+                return func(*args, **kwargs)
+
+        base_mod.MoviePilotTool = _FakeMoviePilotTool
+        monkeypatch.setitem(sys.modules, "app.agent", agent_pkg)
+        monkeypatch.setitem(sys.modules, "app.agent.tools", tools_pkg)
+        monkeypatch.setitem(sys.modules, "app.agent.tools.base", base_mod)
+
+        tool_classes = plugin.get_agent_tools()
+        assert len(tool_classes) == 3
+        tools = [cls(session_id="s1", user_id="u1") for cls in tool_classes]
+        by_name = {t.name: t for t in tools}
+        assert set(by_name.keys()) == {
+            "subtitle_agent_status",
+            "subtitle_agent_download",
+            "subtitle_agent_backfill",
+        }
+        for t in tools:
+            assert issubclass(type(t), _FakeMoviePilotTool)
+            assert t.require_admin is True
+            assert t.required_channel_scopes == ()
+
+        status_out = asyncio.run(by_name["subtitle_agent_status"].run())
+        status_json = json.loads(status_out)
+        assert status_json["success"] is True
+        assert status_json["data"]["pending_captchas"] == 1
+        assert state.api_token not in status_out
+        assert secret_web_token not in status_out
+
+        # job_id lookup must recursively redact sensitive keys and token query params in web_url
+        plugin.save_data(
+            "manual_jobs",
+            {
+                "job123": {
+                    "job_id": "job123",
+                    "media_name": "Dune (2021)",
+                    "status": "captcha_required",
+                    "message": "需要验证码",
+                    "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    "result_data": {
+                        "web_url": f"https://mp.example/api/v1/plugin/SubtitleAgentBridge/captcha_web?token={secret_web_token}",
+                        "nested": {"cookie": "sid=secret", "password": "pw", "ok": True},
+                    },
+                }
+            },
+        )
+        job_out = asyncio.run(by_name["subtitle_agent_status"].run(job_id="job123"))
+        job_json = json.loads(job_out)
+        assert job_json["success"] is True
+        assert secret_web_token not in job_out
+        assert "sid=secret" not in job_out
+        assert "token=%5BREDACTED%5D" in job_json["data"]["result_data"]["web_url"]
+        assert job_json["data"]["result_data"]["nested"] == {"ok": True}
+
+        # Mock download_subtitle_async so no background network thread runs
+        monkeypatch.setattr(
+            plugin,
+            "download_subtitle_async",
+            lambda **kw: sys.modules["app.schemas.response"].Response(
+                success=True,
+                message="queued",
+                data={
+                    "job_id": "j1",
+                    "web_token": secret_web_token,
+                    "web_url": f"https://mp.example/cap?token={secret_web_token}",
+                    "title": kw["title"],
+                },
+            ),
+        )
+        dl_out = asyncio.run(by_name["subtitle_agent_download"].run(title="Dune"))
+        dl_json = json.loads(dl_out)
+        assert dl_json["success"] is True
+        assert dl_json["data"]["job_id"] == "j1"
+        assert secret_web_token not in dl_out
+
+        # Backfill tool truncates items/skipped_files/missing_files/errors to <= 20
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                plugin,
+                "backfill_directory",
+                lambda **_kw: sys.modules["app.schemas.response"].Response(
+                    success=True,
+                    message="ok",
+                    data={
+                        "items": [f"item-{i}" for i in range(30)],
+                        "skipped_files": [f"skip-{i}" for i in range(35)],
+                        "missing_files": [f"miss-{i}" for i in range(25)],
+                        "errors": [f"err-{i}" for i in range(25)],
+                    },
+                ),
+            )
+            trunc_out = json.loads(asyncio.run(by_name["subtitle_agent_backfill"].run(directory=str(tmp_path), max_files=0)))
+            assert len(trunc_out["data"]["items"]) == 20
+            assert len(trunc_out["data"]["skipped_files"]) == 20
+            assert len(trunc_out["data"]["missing_files"]) == 20
+            assert len(trunc_out["data"]["errors"]) == 20
+
+        scan_dir = tmp_path / "media"
+        scan_dir.mkdir()
+        (scan_dir / "Dune (2021).mkv").write_bytes(b"")
+        plugin._include_paths = str(scan_dir)
+        plugin._exclude_keywords = ""
+        bf_out = asyncio.run(by_name["subtitle_agent_backfill"].run(directory=str(scan_dir), dry_run=True))
+        bf_json = json.loads(bf_out)
+        assert bf_json["success"] is True, bf_json
+
+        # Disabled plugin cleanly returns failure JSON without raising
+        plugin._enabled = False
+        disabled_out = json.loads(asyncio.run(by_name["subtitle_agent_status"].run()))
+        assert disabled_out["success"] is False
+    finally:
+        plugin.close()
+        assert plugin._agent_tool_classes is None
