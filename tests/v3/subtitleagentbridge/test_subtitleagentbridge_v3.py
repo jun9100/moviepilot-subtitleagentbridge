@@ -248,11 +248,11 @@ def test_metadata_and_version_sync(monkeypatch: pytest.MonkeyPatch, tmp_path: Pa
     pkg_v2 = json.loads((REPO_ROOT / "package.v2.json").read_text(encoding="utf-8"))["SubtitleAgentBridge"]
     pkg_v1 = json.loads((REPO_ROOT / "package.json").read_text(encoding="utf-8"))["SubtitleAgentBridge"]
 
-    assert plugin.plugin_version == "1.2.0"
+    assert plugin.plugin_version == "1.2.1"
     assert plugin.supports_storage_instances is True
     assert pkg_v3["version"] == plugin.plugin_version
     assert pkg_v3["system_version"] == ">=3.0.0"
-    assert list(pkg_v3["history"].keys())[:3] == ["v1.2.0", "v1.1.0", "v1.0.1"]
+    assert list(pkg_v3["history"].keys())[:3] == ["v1.2.1", "v1.2.0", "v1.1.0"]
     assert pkg_v2.get("v3") is False
     assert pkg_v1.get("v3") is False
 
@@ -719,6 +719,11 @@ def test_dashboard_widgets_notifications_and_agent_tools(
                 "result_data": {
                     "web_url": f"https://mp.example/api/v1/plugin/SubtitleAgentBridge/captcha_web?token={secret_web_token}",
                     "alt_url": "HTTPS://admin:pw@mp.example/p#/view?secret=s2&ok=1",
+                    "frag_eq_q": "https://mp.example/cap#token=fragqsec?next=/home",
+                    "frag_multi_q": "https://mp.example/cap#/view?a=1?token=multiqsec",
+                    "bad_url": "https://user:pass@[bad/path?token=badsec",
+                    "nested_url": "https://mp.example/go?redirect=https%3A%2F%2Fother.example%2F%3Fsecret%3Dnestedsec&ok=2",
+                    "pg_url": "postgresql://dbu:dbp@db.example/mp",
                     "nested": {"cookie": "sid=secret", "password": "pw", "ok": True},
                 },
             },
@@ -726,16 +731,27 @@ def test_dashboard_widgets_notifications_and_agent_tools(
         job_out = asyncio.run(by_name["subtitle_agent_status"].run(job_id="job123"))
         job_json = json.loads(job_out)
         assert job_json["success"] is True
-        assert secret_web_token not in job_out
-        assert "sid=secret" not in job_out
-        assert "user:pass" not in job_out
-        assert "msgsec" not in job_out
-        assert "fragsec" not in job_out
-        assert "admin:pw" not in job_out
-        assert "secret=s2" not in job_out
+        for leaked in (
+            secret_web_token,
+            "sid=secret",
+            "user:pass",
+            "msgsec",
+            "fragsec",
+            "admin:pw",
+            "secret=s2",
+            "fragqsec",
+            "multiqsec",
+            "badsec",
+            "nestedsec",
+            "dbu:dbp",
+        ):
+            assert leaked not in job_out, f"leaked {leaked} in {job_out}"
         assert "id=42" in job_json["data"]["message"]
         assert "tab=1" in job_json["data"]["message"]
         assert "ok=1" in job_json["data"]["result_data"]["alt_url"]
+        assert "a=1" in job_json["data"]["result_data"]["frag_multi_q"]
+        assert job_json["data"]["result_data"]["bad_url"] == "[REDACTED_URL]"
+        assert "ok=2" in job_json["data"]["result_data"]["nested_url"]
         assert "token=%5BREDACTED%5D" in job_json["data"]["result_data"]["web_url"]
         assert job_json["data"]["result_data"]["nested"] == {"ok": True}
 
@@ -935,3 +951,139 @@ def test_plugin_database_models_and_legacy_migration(
         assert state.api_token == "test-token-v3"
     finally:
         plugin.close()
+        assert plugin._db_ready_engine is None
+
+
+def test_plugin_database_hardening_edge_cases(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from datetime import datetime, timedelta
+
+    _ensure_stub_host(monkeypatch, tmp_path=tmp_path)
+    mod = importlib.import_module("app.plugins.subtitleagentbridge")
+    now = datetime.now()
+    fresh_ts = now.strftime("%Y-%m-%d %H:%M:%S")
+    older_ts = (now - timedelta(minutes=10)).strftime("%Y-%m-%d %H:%M:%S")
+
+    # 1. Failed session.commit() during migration preserves legacy PluginData keys
+    plugin_rb = mod.SubtitleAgentBridge()
+    try:
+        plugin_rb.save_data(
+            "captcha_tasks",
+            {"cap_rb": {"challenge_id": "c_rb", "web_token": "t_rb", "created_at": fresh_ts}},
+        )
+        handle = plugin_rb.get_database()
+        real_session = handle.session
+
+        class _FailCommitSession:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def __enter__(self):
+                self._inner.__enter__()
+                return self
+
+            def __exit__(self, *args):
+                return self._inner.__exit__(*args)
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+            def commit(self):
+                raise RuntimeError("simulated commit failure")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(handle, "session", lambda: _FailCommitSession(real_session()))
+            with pytest.raises(RuntimeError, match="simulated commit failure"):
+                plugin_rb.init_plugin({"enabled": True, "host": "http://127.0.0.1:8178", "periodic_enabled": False})
+        assert "cap_rb" in (plugin_rb.get_data("captcha_tasks") or {})
+        assert plugin_rb._legacy_db_migrated is False
+    finally:
+        plugin_rb.close()
+        assert plugin_rb._db_ready_engine is None
+
+    # 2. Existing DB row preserved over colliding legacy ID, and >64-char legacy PK skipped safely
+    plugin_mig = mod.SubtitleAgentBridge()
+    try:
+        plugin_mig.init_plugin({"enabled": True, "host": "http://127.0.0.1:8178", "periodic_enabled": False})
+        plugin_mig._SubtitleAgentBridge__save_manual_job(
+            job_id="collide_1",
+            payload={"job_id": "collide_1", "status": "success", "media_name": "DB Winner", "created_at": fresh_ts},
+        )
+        plugin_mig._SubtitleAgentBridge__upsert_captcha_task(
+            task_id="cap_collide",
+            payload={"challenge_id": "db_ch", "web_token": "db_tok", "media_name": "DB Cap", "created_at": fresh_ts},
+        )
+        long_key = "x" * 70
+        plugin_mig.save_data(
+            "manual_jobs",
+            {
+                "collide_1": {"job_id": "collide_1", "status": "queued", "media_name": "Legacy Loser", "created_at": older_ts},
+                long_key: {"job_id": long_key, "status": "queued", "media_name": "Too Long", "created_at": fresh_ts},
+            },
+        )
+        plugin_mig.save_data(
+            "captcha_tasks",
+            {
+                "cap_collide": {"challenge_id": "legacy_ch", "web_token": "legacy_tok", "created_at": older_ts},
+                long_key: {"challenge_id": "too_long_ch", "web_token": "too_long_tok", "created_at": fresh_ts},
+            },
+        )
+        plugin_mig.init_plugin({"enabled": True, "host": "http://127.0.0.1:8178", "periodic_enabled": False})
+        assert plugin_mig.get_data("manual_jobs") is None
+        assert plugin_mig.get_data("captcha_tasks") is None
+        assert plugin_mig.job_status(job_id="collide_1").data["media_name"] == "DB Winner"
+        assert long_key not in plugin_mig._SubtitleAgentBridge__load_manual_jobs()
+        caps = plugin_mig._SubtitleAgentBridge__load_captcha_tasks()
+        assert caps["cap_collide"]["challenge_id"] == "db_ch"
+        assert long_key not in caps
+
+        # Oversized PK ignored by direct upsert/save/update/delete
+        plugin_mig._SubtitleAgentBridge__save_manual_job(job_id=long_key, payload={"status": "queued", "created_at": fresh_ts})
+        plugin_mig._SubtitleAgentBridge__update_manual_job(job_id=long_key, status="failed", message="nope")
+        plugin_mig._SubtitleAgentBridge__upsert_captcha_task(task_id=long_key, payload={"challenge_id": "c", "created_at": fresh_ts})
+        plugin_mig._SubtitleAgentBridge__delete_captcha_task(task_id=long_key)
+        assert long_key not in plugin_mig._SubtitleAgentBridge__load_manual_jobs()
+        assert long_key not in plugin_mig._SubtitleAgentBridge__load_captcha_tasks()
+
+        # 3. __submit_captcha_task reloads latest row under lock and does NOT resurrect deleted row
+        plugin_mig._SubtitleAgentBridge__upsert_captcha_task(
+            task_id="cap_del",
+            payload={
+                "challenge_id": "ch_del",
+                "web_token": "tok_del",
+                "media_name": "Del Movie",
+                "target_file": str(tmp_path / "del.mkv"),
+                "created_at": fresh_ts,
+            },
+        )
+
+        def _fake_solve(**_kw):
+            plugin_mig._SubtitleAgentBridge__delete_captcha_task(task_id="cap_del")
+            return b"1\n00:00:01,000 --> 00:00:02,000\nhi\n", "srt", "ok", None
+
+        with monkeypatch.context() as mp:
+            mp.setattr(plugin_mig, "_SubtitleAgentBridge__solve_captcha_download", _fake_solve)
+            mp.setattr(plugin_mig, "_SubtitleAgentBridge__resolve_target_file_for_write", lambda **_kw: str(tmp_path / "del.mkv"))
+            mp.setattr(plugin_mig, "_SubtitleAgentBridge__maybe_auto_sync_timing", lambda **kw: (kw["content"], ""))
+            res = plugin_mig._SubtitleAgentBridge__submit_captcha_task(task_id="cap_del", code="1234")
+        assert res.success is True
+        assert "cap_del" not in plugin_mig._SubtitleAgentBridge__load_captcha_tasks()
+    finally:
+        plugin_mig.close()
+        assert plugin_mig._db_ready_engine is None
+
+    # 4. Class-level RLock default prevents deadlock even when __init__ is bypassed via object.__new__
+    bare = object.__new__(mod.SubtitleAgentBridge)
+    assert bare._manual_job_lock.acquire(blocking=False)
+    try:
+        assert bare._manual_job_lock.acquire(blocking=False)
+        bare._manual_job_lock.release()
+    finally:
+        bare._manual_job_lock.release()
+    assert bare._captcha_task_lock.acquire(blocking=False)
+    try:
+        assert bare._captcha_task_lock.acquire(blocking=False)
+        bare._captcha_task_lock.release()
+    finally:
+        bare._captcha_task_lock.release()
