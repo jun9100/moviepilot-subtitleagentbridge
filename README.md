@@ -83,12 +83,16 @@
 
 ## 插件 API
 
-- `/api/v1/plugin/SubtitleAgentBridge/download_subtitle`
-- `/api/v1/plugin/SubtitleAgentBridge/download_subtitle_async`
-- `/api/v1/plugin/SubtitleAgentBridge/job_status`
-- `/api/v1/plugin/SubtitleAgentBridge/notify_status`
-- `/api/v1/plugin/SubtitleAgentBridge/backfill_directory`
-- `/api/v1/plugin/SubtitleAgentBridge/submit_captcha`
+所有接口均为 `GET` 请求（通过查询参数传参）：
+
+- `GET /api/v1/plugin/SubtitleAgentBridge/download_subtitle`
+- `GET /api/v1/plugin/SubtitleAgentBridge/download_subtitle_async`
+- `GET /api/v1/plugin/SubtitleAgentBridge/job_status`
+- `GET /api/v1/plugin/SubtitleAgentBridge/notify_status`
+- `GET /api/v1/plugin/SubtitleAgentBridge/submit_captcha`
+- `GET /api/v1/plugin/SubtitleAgentBridge/captcha_web`（支持凭短期 `token` 匿名打开，或凭 `API Key + task_id` 打开）
+- `GET /api/v1/plugin/SubtitleAgentBridge/backfill_directory`
+- `GET /api/v1/plugin/SubtitleAgentBridge/debug_subtitle_presence`
 
 鉴权方式：
 

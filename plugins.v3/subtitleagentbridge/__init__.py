@@ -96,7 +96,7 @@ class _SubtitleBackfillInput(BaseModel):
 
 class SubtitleAgentBridge(_PluginBase):
     """
-    MoviePilot 插件示例：对接外部 Subtitle Agent，自动为入库媒体下载字幕。
+    对接外部 MoviePilot Subtitle Agent，自动为入库媒体下载字幕。
     """
 
     plugin_name = "Subtitle Agent Bridge"
