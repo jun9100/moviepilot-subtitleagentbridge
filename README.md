@@ -2,7 +2,7 @@
 
 `SubtitleAgentBridge` 是用于对接 `moviepilot-subtitle-agent` 的 MoviePilot 插件。
 
-> 当前文档对应版本：V3 `v1.0.1`（最低要求 MoviePilot `>=3.0.0`）；V2 `v0.5.63`
+> 当前文档对应版本：V3 `v1.1.0`（最低要求 MoviePilot `>=3.0.0`）；V2 `v0.5.63`
 
 ## 插件作用
 
@@ -18,6 +18,16 @@
 - `plugins.v2/subtitleagentbridge/__init__.py`（MoviePilot V2 保留实现）
 - `package.v2.json`、`package.json`（V2/历史索引，已标记 `"v3": false`）
 - `tests/v3/subtitleagentbridge/`（V3 单元测试）
+
+## MoviePilot V3 增强能力
+
+- **仪表板（`get_dashboard` / `get_dashboard_meta`）**：键名 `overview`，展示运行状态、最近成功/失败数、待处理验证码数量、定时补字幕计划与近期任务摘要（自动刷新 60s，不含任何密钥或 `web_token`）。
+- **移动端桌面小组件（`get_widgets` / `get_widget_data`）**：键名 `overview`（`kind: "metrics"`），提供脱敏后的 4 项核心指标与最多 6 条待验证/近期任务摘要。
+- **声明式通知类型（`get_notification_types`）**：支持在 V3 通知模板设置页自定义并预览 `subtitle_downloaded`（字幕下载结果）、`subtitle_captcha_required`（验证码/人工处理提醒）、`subtitle_backfill_summary`（目录补字幕汇总）。
+- **AI Agent 工具（`get_agent_tools`，仅管理员可用）**：
+  - `subtitle_agent_status`：只读查询运行状态、待验证队列及指定任务状态
+  - `subtitle_agent_download`：异步提交字幕搜索下载任务
+  - `subtitle_agent_backfill`：扫描目录并补齐缺失字幕（默认 `dry_run=true`，单次上限 200 文件）
 
 ## 安装方式
 

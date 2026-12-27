@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hmac
 import json
 import re
@@ -9,18 +10,20 @@ import subprocess
 import tempfile
 import threading
 import time
+import weakref
 import zipfile
 from datetime import datetime, timedelta
 from difflib import SequenceMatcher
 from html import escape
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, ClassVar, Dict, Iterator, List, Optional, Tuple, Type
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 from urllib.request import Request, urlopen
 from uuid import uuid4
 
 from fastapi import Request as FastAPIRequest
 from fastapi.responses import HTMLResponse
+from pydantic import BaseModel, Field
 from app.schemas.response import Response
 from app.schemas.types import EventType, MediaSource, MediaType, MessageType, NotificationChannel
 from app.sdk.config import settings
@@ -33,6 +36,30 @@ from app.sdk.services import StorageHelper
 _USER_MESSAGE_EVENT = getattr(EventType, "UserMessage", None)
 
 
+class _SubtitleStatusInput(BaseModel):
+    job_id: str = Field(default="", description="可选，指定要查询的手动任务ID；留空则返回汇总与最近任务")
+
+
+class _SubtitleDownloadInput(BaseModel):
+    title: str = Field(..., min_length=1, description="影视标题")
+    media_type: str = Field(default="movie", description="媒体类型：movie 或 tv")
+    year: Optional[int] = Field(default=None, description="发行年份")
+    season: Optional[int] = Field(default=None, description="季号（剧集适用）")
+    episode: Optional[int] = Field(default=None, description="集号（剧集适用）")
+    target_file: str = Field(default="", description="可选，目标视频文件路径")
+    languages: str = Field(default="", description="可选，语言列表如 zh-cn,zh-tw")
+
+
+class _SubtitleBackfillInput(BaseModel):
+    directory: str = Field(..., min_length=1, description="待扫描的媒体目录路径")
+    recursive: bool = Field(default=True, description="是否递归扫描子目录")
+    media_type: str = Field(default="", description="可选媒体类型筛选：movie 或 tv")
+    name_contains: str = Field(default="", description="可选文件名关键词过滤")
+    overwrite: bool = Field(default=False, description="是否覆盖已有字幕")
+    max_files: int = Field(default=20, ge=1, le=200, description="单次最多处理的视频文件数（1-200）")
+    dry_run: bool = Field(default=True, description="默认仅预演扫描不写入；确认需实际下载时设为 false")
+
+
 class SubtitleAgentBridge(_PluginBase):
     """
     MoviePilot 插件示例：对接外部 Subtitle Agent，自动为入库媒体下载字幕。
@@ -41,7 +68,7 @@ class SubtitleAgentBridge(_PluginBase):
     plugin_name = "Subtitle Agent Bridge"
     plugin_desc = "调用外部 MoviePilot Subtitle Agent 自动检索并下载字幕。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.0.1"
+    plugin_version = "1.1.0"
     plugin_author = "jun9100"
     author_url = "https://github.com/jun9100/moviepilot-subtitleagentbridge"
     plugin_config_prefix = "subtitleagentbridge_"
@@ -95,6 +122,7 @@ class SubtitleAgentBridge(_PluginBase):
     _target_resolve_scan_limit: int = 3000
     _manual_subtitle_inbox_dir: str = ""
     _manual_subtitle_recent_minutes: int = 180
+    _agent_tool_classes: Optional[Tuple[Any, List[Type[Any]]]] = None
 
     _subtitle_suffixes = {".srt", ".ass", ".ssa", ".sub", ".vtt"}
     _subtitle_archive_suffixes = {".zip", ".rar", ".7z"}
@@ -946,7 +974,486 @@ class SubtitleAgentBridge(_PluginBase):
             }
         ]
 
+    def __build_status_snapshot(self) -> Dict[str, Any]:
+        """构建脱敏后的运行状态快照，供仪表板、桌面小组件与 Agent 只读工具共用。"""
+        last_result = self.get_data("last_result") or {}
+        if not isinstance(last_result, dict):
+            last_result = {}
+        captcha_tasks = self.__load_captcha_tasks()
+        captcha_items: List[Dict[str, str]] = []
+        for task_id, payload in sorted(
+            captcha_tasks.items(),
+            key=lambda pair: str((pair[1] or {}).get("updated_at") or (pair[1] or {}).get("created_at") or ""),
+            reverse=True,
+        ):
+            if not isinstance(payload, dict):
+                continue
+            captcha_items.append({
+                "task_id": str(task_id),
+                "media_name": str(payload.get("media_name") or "未知媒体"),
+                "updated_at": str(payload.get("updated_at") or payload.get("created_at") or ""),
+            })
+            if len(captcha_items) >= 6:
+                break
+
+        self.__cleanup_manual_jobs()
+        raw_jobs = self.__load_manual_jobs()
+        recent_jobs: List[Dict[str, str]] = []
+        for payload in sorted(
+            raw_jobs.values(),
+            key=lambda item: str((item or {}).get("updated_at") or ""),
+            reverse=True,
+        ):
+            if not isinstance(payload, dict):
+                continue
+            recent_jobs.append({
+                "job_id": str(payload.get("job_id") or ""),
+                "media_name": str(payload.get("media_name") or payload.get("title") or "未知任务"),
+                "status": str(payload.get("status") or ""),
+                "message": str(payload.get("message") or ""),
+                "updated_at": str(payload.get("updated_at") or ""),
+            })
+            if len(recent_jobs) >= 10:
+                break
+
+        mode = self.__normalize_periodic_mode(self._periodic_mode)
+        schedule_text = (
+            f"每日 {self._periodic_daily_time}"
+            if mode == "daily"
+            else f"每 {self._periodic_interval_hours} 小时"
+        )
+        return {
+            "enabled": bool(self._enabled),
+            "host_configured": bool(str(self._host or "").strip()),
+            "periodic_enabled": bool(self._periodic_enabled),
+            "periodic_schedule": schedule_text,
+            "last_time": str(last_result.get("time") or "-"),
+            "last_total": int(last_result.get("total") or 0),
+            "last_success": int(last_result.get("success") or 0),
+            "last_skipped": int(last_result.get("skipped") or 0),
+            "last_excluded": int(last_result.get("excluded") or 0),
+            "last_failed": int(last_result.get("failed") or 0),
+            "pending_captchas": len(captcha_tasks),
+            "captcha_items": captcha_items,
+            "recent_jobs": recent_jobs,
+        }
+
+    def get_dashboard_meta(self) -> List[Dict[str, str]]:
+        return [{"key": "overview", "name": "Subtitle Agent 状态"}]
+
+    def get_dashboard(
+        self,
+        key: str = "",
+        user_agent: Optional[str] = None,
+        **kwargs: Any,
+    ) -> Optional[Tuple[Dict[str, Any], Dict[str, Any], List[dict]]]:
+        del user_agent, kwargs
+        if key not in ("", "overview"):
+            return None
+        snap = self.__build_status_snapshot()
+        cols = {"cols": 12, "md": 6}
+        attrs = {
+            "title": "Subtitle Agent 状态",
+            "subtitle": f"最近执行：{snap['last_time']}",
+            "refresh": 60,
+            "border": True,
+        }
+        status_chip_color = "success" if snap["enabled"] and snap["host_configured"] else "warning"
+        status_text = (
+            "运行中" if snap["enabled"] and snap["host_configured"]
+            else ("未配置服务地址" if snap["enabled"] else "已停用")
+        )
+        elements: List[dict] = [
+            {
+                "component": "VRow",
+                "props": {"dense": True},
+                "content": [
+                    {
+                        "component": "VCol",
+                        "props": {"cols": 6, "sm": 3},
+                        "content": [
+                            {
+                                "component": "VChip",
+                                "props": {"color": status_chip_color, "variant": "tonal", "size": "small"},
+                                "text": status_text,
+                            }
+                        ],
+                    },
+                    {
+                        "component": "VCol",
+                        "props": {"cols": 6, "sm": 3},
+                        "content": [
+                            {
+                                "component": "div",
+                                "props": {"class": "text-caption text-medium-emphasis"},
+                                "text": "成功",
+                            },
+                            {
+                                "component": "div",
+                                "props": {"class": "text-h6 text-success"},
+                                "text": str(snap["last_success"]),
+                            },
+                        ],
+                    },
+                    {
+                        "component": "VCol",
+                        "props": {"cols": 6, "sm": 3},
+                        "content": [
+                            {
+                                "component": "div",
+                                "props": {"class": "text-caption text-medium-emphasis"},
+                                "text": "失败",
+                            },
+                            {
+                                "component": "div",
+                                "props": {"class": f"text-h6 {'text-error' if snap['last_failed'] > 0 else ''}"},
+                                "text": str(snap["last_failed"]),
+                            },
+                        ],
+                    },
+                    {
+                        "component": "VCol",
+                        "props": {"cols": 6, "sm": 3},
+                        "content": [
+                            {
+                                "component": "div",
+                                "props": {"class": "text-caption text-medium-emphasis"},
+                                "text": "待验证",
+                            },
+                            {
+                                "component": "div",
+                                "props": {"class": f"text-h6 {'text-warning' if snap['pending_captchas'] > 0 else ''}"},
+                                "text": str(snap["pending_captchas"]),
+                            },
+                        ],
+                    },
+                ],
+            },
+            {
+                "component": "VAlert",
+                "props": {"type": "info", "variant": "tonal", "density": "compact", "class": "mt-2"},
+                "text": (
+                    f"定时补字幕：{'开启（' + snap['periodic_schedule'] + '）' if snap['periodic_enabled'] else '关闭'}"
+                    f" · 最近处理 {snap['last_total']} 个（跳过 {snap['last_skipped']} / 排除 {snap['last_excluded']}）"
+                ),
+            },
+        ]
+        summary_lines = [
+            f"[待验证] {item['media_name']} ({item['task_id']})"
+            for item in snap["captcha_items"][:3]
+        ] + [
+            f"[{job['status'] or 'unknown'}] {job['media_name']}"
+            for job in snap["recent_jobs"][:3]
+        ]
+        if summary_lines:
+            elements.append(
+                {
+                    "component": "div",
+                    "props": {"class": "text-body-2 mt-2"},
+                    "text": "；".join(summary_lines[:5]),
+                }
+            )
+        return cols, attrs, elements
+
+    def get_widgets(self) -> List[Dict[str, Any]]:
+        return [
+            {
+                "key": "overview",
+                "name": "字幕助手状态",
+                "description": "展示最近补字幕结果、待处理验证码数量与定时任务状态",
+                "kind": "metrics",
+                "refresh": 60,
+            }
+        ]
+
+    def get_widget_data(self, key: str = "") -> Optional[Dict[str, Any]]:
+        if key not in ("", "overview"):
+            return None
+        snap = self.__build_status_snapshot()
+        items: List[Dict[str, Any]] = []
+        for cap in snap["captcha_items"]:
+            items.append({
+                "id": f"cap-{cap['task_id']}",
+                "title": cap["media_name"][:120],
+                "subtitle": f"任务 {cap['task_id']}",
+                "trailing": "待验证",
+            })
+            if len(items) >= 6:
+                break
+        if len(items) < 6:
+            for job in snap["recent_jobs"]:
+                items.append({
+                    "id": f"job-{job['job_id'] or len(items)}",
+                    "title": job["media_name"][:120],
+                    "subtitle": job["message"][:160] or None,
+                    "trailing": (job["status"] or "unknown")[:32],
+                })
+                if len(items) >= 6:
+                    break
+        if snap["enabled"] and snap["host_configured"]:
+            message = "运行正常" if snap["last_failed"] == 0 else f"最近有 {snap['last_failed']} 项失败"
+        elif snap["enabled"]:
+            message = "已启用但未配置服务地址"
+        else:
+            message = "插件未启用"
+        return {
+            "title": "Subtitle Agent Bridge",
+            "subtitle": f"最近执行 {snap['last_time']}",
+            "kind": "metrics",
+            "metrics": [
+                {
+                    "id": "last_success",
+                    "label": "最近成功",
+                    "value": str(snap["last_success"]),
+                    "subValue": f"共 {snap['last_total']} 项",
+                    "tone": "success",
+                },
+                {
+                    "id": "last_failed",
+                    "label": "最近失败",
+                    "value": str(snap["last_failed"]),
+                    "tone": "danger" if snap["last_failed"] > 0 else "muted",
+                },
+                {
+                    "id": "pending_captchas",
+                    "label": "待处理验证码",
+                    "value": str(snap["pending_captchas"]),
+                    "tone": "warning" if snap["pending_captchas"] > 0 else "success",
+                },
+                {
+                    "id": "periodic_mode",
+                    "label": "定时补字幕",
+                    "value": "开启" if snap["periodic_enabled"] else "关闭",
+                    "subValue": snap["periodic_schedule"] if snap["periodic_enabled"] else None,
+                    "tone": "primary" if snap["periodic_enabled"] else "muted",
+                },
+            ],
+            "items": items,
+            "message": message,
+        }
+
+    def get_notification_types(self) -> Optional[List[Any]]:
+        try:
+            from app.schemas.message import PluginNotificationSample, PluginNotificationType
+        except Exception:
+            return None
+        return [
+            PluginNotificationType(
+                type="subtitle_downloaded",
+                name="字幕下载结果",
+                description="自动入库或手动触发字幕下载完成/失败时发送",
+                sample=PluginNotificationSample(
+                    title="Subtitle Agent 字幕下载结果",
+                    text="媒体: Dune (2021)\n成功: 1，跳过: 0，失败: 0",
+                ),
+            ),
+            PluginNotificationType(
+                type="subtitle_captcha_required",
+                name="验证码/人工处理提醒",
+                description="字幕源触发人工验证码或需手动导入字幕包时发送",
+                sample=PluginNotificationSample(
+                    title="Subtitle Agent 需要人工处理",
+                    text="媒体: 示例电影\n请通过通知中的验证码链接或 /sub import 完成处理",
+                ),
+            ),
+            PluginNotificationType(
+                type="subtitle_backfill_summary",
+                name="目录补字幕汇总",
+                description="目录扫描或定时补字幕任务完成时发送汇总结果",
+                sample=PluginNotificationSample(
+                    title="Subtitle Agent 补字幕结果",
+                    text="共扫描 20 个视频，成功 3 个，跳过 17 个，排除 0 个，失败 0 个",
+                ),
+            ),
+        ]
+
+    def get_agent_tools(self) -> List[Type[Any]]:
+        try:
+            from app.agent.tools.base import MoviePilotTool
+        except Exception:
+            return []
+
+        cached = self._agent_tool_classes
+        if cached is not None and cached[0] is MoviePilotTool:
+            return list(cached[1])
+
+        plugin_ref = weakref.ref(self)
+
+        def _get_active_plugin() -> Optional["SubtitleAgentBridge"]:
+            inst = plugin_ref()
+            if inst is None or not inst.get_state():
+                return None
+            return inst
+
+        async def _call_blocking(tool_self: Any, func: Any, *args: Any, **kwargs: Any) -> Any:
+            runner = getattr(tool_self, "run_blocking", None)
+            if callable(runner):
+                return await runner("plugin", func, *args, **kwargs)
+            return await asyncio.to_thread(func, *args, **kwargs)
+
+        class SubtitleAgentStatusTool(MoviePilotTool):
+            _plugin_ref: ClassVar[Optional[weakref.ReferenceType[Any]]] = plugin_ref
+            required_channel_scopes: ClassVar[tuple[str, ...]] = ()
+            name: str = Field(default="subtitle_agent_status", description="查询 Subtitle Agent Bridge 运行状态与任务")
+            tags: list[str] = Field(default_factory=lambda: ["read", "plugin", "admin"])
+            description: str = Field(
+                default="只读查询 SubtitleAgentBridge 的运行状态、最近补字幕统计、待处理验证码数量及手动任务状态。",
+                description="工具用途说明",
+            )
+            require_admin: bool = Field(default=True, description="仅管理员可调用")
+            args_schema: Type[BaseModel] = Field(default=_SubtitleStatusInput, description="输入参数")
+
+            def get_tool_message(self, **kwargs: object) -> Optional[str]:
+                job_id = str(kwargs.get("job_id") or "").strip()
+                return f"查询字幕任务 {job_id} 状态" if job_id else "查询 Subtitle Agent Bridge 运行状态"
+
+            async def run(self, job_id: str = "", **kwargs: object) -> str:
+                del kwargs
+                inst = _get_active_plugin()
+                if inst is None:
+                    return json.dumps({"success": False, "message": "插件未启用或已重载"}, ensure_ascii=False)
+                normalized = str(job_id or "").strip()
+                if normalized:
+                    resp = await _call_blocking(self, inst.job_status, job_id=normalized)
+                    return json.dumps(
+                        {
+                            "success": bool(getattr(resp, "success", False)),
+                            "message": str(getattr(resp, "message", "")),
+                            "data": getattr(resp, "data", None),
+                        },
+                        ensure_ascii=False,
+                        default=str,
+                    )
+                snap = await _call_blocking(self, inst._SubtitleAgentBridge__build_status_snapshot)
+                return json.dumps({"success": True, "data": snap}, ensure_ascii=False, default=str)
+
+        class SubtitleAgentDownloadTool(MoviePilotTool):
+            _plugin_ref: ClassVar[Optional[weakref.ReferenceType[Any]]] = plugin_ref
+            required_channel_scopes: ClassVar[tuple[str, ...]] = ()
+            name: str = Field(default="subtitle_agent_download", description="异步触发字幕下载任务")
+            tags: list[str] = Field(default_factory=lambda: ["write", "plugin", "admin"])
+            description: str = Field(
+                default="为指定影视异步提交 SubtitleAgentBridge 字幕搜索下载任务，返回任务 ID（不返回敏感密钥）。",
+                description="工具用途说明",
+            )
+            require_admin: bool = Field(default=True, description="仅管理员可调用")
+            args_schema: Type[BaseModel] = Field(default=_SubtitleDownloadInput, description="输入参数")
+
+            def get_tool_message(self, **kwargs: object) -> Optional[str]:
+                title = str(kwargs.get("title") or "").strip()
+                return f"提交字幕下载任务：{title}" if title else "提交字幕下载任务"
+
+            async def run(
+                self,
+                title: str,
+                media_type: str = "movie",
+                year: Optional[int] = None,
+                season: Optional[int] = None,
+                episode: Optional[int] = None,
+                target_file: str = "",
+                languages: str = "",
+                **kwargs: object,
+            ) -> str:
+                del kwargs
+                inst = _get_active_plugin()
+                if inst is None:
+                    return json.dumps({"success": False, "message": "插件未启用或已重载"}, ensure_ascii=False)
+                resp = await _call_blocking(
+                    self,
+                    inst.download_subtitle_async,
+                    title=title,
+                    media_type=media_type,
+                    year=year,
+                    season=season,
+                    episode=episode,
+                    target_file=target_file,
+                    languages=languages,
+                )
+                data = getattr(resp, "data", None)
+                if isinstance(data, dict):
+                    data = {k: v for k, v in data.items() if k not in {"apikey", "api_key", "token", "web_token"}}
+                return json.dumps(
+                    {
+                        "success": bool(getattr(resp, "success", False)),
+                        "message": str(getattr(resp, "message", "")),
+                        "data": data,
+                    },
+                    ensure_ascii=False,
+                    default=str,
+                )
+
+        class SubtitleAgentBackfillTool(MoviePilotTool):
+            _plugin_ref: ClassVar[Optional[weakref.ReferenceType[Any]]] = plugin_ref
+            required_channel_scopes: ClassVar[tuple[str, ...]] = ()
+            name: str = Field(default="subtitle_agent_backfill", description="扫描目录并补齐缺失字幕")
+            tags: list[str] = Field(default_factory=lambda: ["write", "plugin", "admin"])
+            description: str = Field(
+                default="扫描指定媒体目录并查漏补齐缺失字幕，默认 dry_run=true 仅预演扫描，单次最多 200 个文件。",
+                description="工具用途说明",
+            )
+            require_admin: bool = Field(default=True, description="仅管理员可调用")
+            args_schema: Type[BaseModel] = Field(default=_SubtitleBackfillInput, description="输入参数")
+
+            def get_tool_message(self, **kwargs: object) -> Optional[str]:
+                directory = str(kwargs.get("directory") or "").strip()
+                action = "预演扫描" if kwargs.get("dry_run", True) else "补齐字幕"
+                return f"{action}目录：{directory}" if directory else f"{action}目录"
+
+            async def run(
+                self,
+                directory: str,
+                recursive: bool = True,
+                media_type: str = "",
+                name_contains: str = "",
+                overwrite: bool = False,
+                max_files: int = 20,
+                dry_run: bool = True,
+                **kwargs: object,
+            ) -> str:
+                del kwargs
+                inst = _get_active_plugin()
+                if inst is None:
+                    return json.dumps({"success": False, "message": "插件未启用或已重载"}, ensure_ascii=False)
+                bounded_max = max(1, min(int(max_files or 20), 200))
+                resp = await _call_blocking(
+                    self,
+                    inst.backfill_directory,
+                    directory=directory,
+                    recursive=bool(recursive),
+                    media_type=media_type,
+                    name_contains=name_contains,
+                    overwrite=bool(overwrite),
+                    max_files=bounded_max,
+                    dry_run=bool(dry_run),
+                )
+                raw_data = getattr(resp, "data", None)
+                summary_data: Any = raw_data
+                if isinstance(raw_data, dict):
+                    summary_data = {
+                        k: (v[:20] if isinstance(v, list) and k in {"downloaded", "errors", "missing_files"} else v)
+                        for k, v in raw_data.items()
+                        if k not in {"apikey", "api_key", "token", "web_token"}
+                    }
+                return json.dumps(
+                    {
+                        "success": bool(getattr(resp, "success", False)),
+                        "message": str(getattr(resp, "message", "")),
+                        "data": summary_data,
+                    },
+                    ensure_ascii=False,
+                    default=str,
+                )
+
+        classes: List[Type[Any]] = [
+            SubtitleAgentStatusTool,
+            SubtitleAgentDownloadTool,
+            SubtitleAgentBackfillTool,
+        ]
+        self._agent_tool_classes = (MoviePilotTool, classes)
+        return list(classes)
+
     def stop_service(self):
+        self._agent_tool_classes = None
         self.__stop_periodic_worker()
 
     def close(self) -> None:
@@ -1343,6 +1850,7 @@ class SubtitleAgentBridge(_PluginBase):
                 text = f"{text}\n" + "\n".join(errors[:5])
             self.post_message(
                 mtype=MessageType.Plugin,
+                notice_type="subtitle_downloaded",
                 title="Subtitle Agent 字幕下载结果",
                 text=text,
             )
@@ -1569,6 +2077,7 @@ class SubtitleAgentBridge(_PluginBase):
         if self._notify:
             self.post_message(
                 mtype=MessageType.Plugin,
+                notice_type="subtitle_downloaded",
                 title="Subtitle Agent 异步任务已提交",
                 text=f"任务ID: {job_id}\n媒体: {media_name}",
             )
@@ -1756,6 +2265,7 @@ class SubtitleAgentBridge(_PluginBase):
                     lines.append(f"结果: {response.message}")
                 self.post_message(
                     mtype=MessageType.Plugin,
+                    notice_type="subtitle_downloaded",
                     title=notice_title,
                     text="\n".join(lines),
                 )
@@ -1766,6 +2276,7 @@ class SubtitleAgentBridge(_PluginBase):
             if self._notify:
                 self.post_message(
                     mtype=MessageType.Plugin,
+                    notice_type="subtitle_downloaded",
                     title="Subtitle Agent 异步任务异常",
                     text=f"任务ID: {job_id}\n媒体: {media_name}\n{message}",
                 )
@@ -2193,6 +2704,7 @@ class SubtitleAgentBridge(_PluginBase):
                 text = f"{text}\n" + "\n".join(errors[:5])
             self.post_message(
                 mtype=MessageType.Plugin,
+                notice_type="subtitle_backfill_summary",
                 title="Subtitle Agent 扫描结果" if dry_run_flag else "Subtitle Agent 补字幕结果",
                 text=text,
             )
@@ -4012,6 +4524,7 @@ class SubtitleAgentBridge(_PluginBase):
         if self._notify:
             self.post_message(
                 mtype=MessageType.Plugin,
+                notice_type="subtitle_captcha_required",
                 title=notice_title,
                 text="\n".join(text_lines),
             )
@@ -5861,12 +6374,15 @@ class SubtitleAgentBridge(_PluginBase):
         text: str,
         message_context: Optional[Dict[str, Any]],
         image: Optional[str] = None,
+        notice_type: Optional[str] = None,
     ) -> None:
         payload: Dict[str, Any] = {
             "mtype": MessageType.Plugin,
             "title": title,
             "text": text,
         }
+        if notice_type:
+            payload["notice_type"] = notice_type
         if image:
             payload["image"] = image
         if isinstance(message_context, dict):
