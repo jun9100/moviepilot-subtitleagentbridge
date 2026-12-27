@@ -24,9 +24,12 @@ from uuid import uuid4
 from fastapi import Request as FastAPIRequest
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
+from sqlalchemy import String, Text, delete, select
+from sqlalchemy.orm import Mapped, mapped_column
 from app.schemas.response import Response
 from app.schemas.types import EventType, MediaSource, MediaType, MessageType, NotificationChannel
 from app.sdk.config import settings
+from app.sdk.database import plugin_declarative_base
 from app.sdk.events import Event, eventmanager
 from app.sdk.logging import logger
 from app.sdk.media import resolve_media_identity
@@ -34,6 +37,37 @@ from app.sdk.plugin import _PluginBase
 from app.sdk.services import StorageHelper
 
 _USER_MESSAGE_EVENT = getattr(EventType, "UserMessage", None)
+_PluginDBBase = plugin_declarative_base()
+
+
+class SubtitleManualJob(_PluginDBBase):
+    """插件自有数据库中的手动下载/回填/导入任务表。"""
+
+    __tablename__ = "subtitle_manual_jobs"
+
+    job_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="queued", index=True)
+    media_name: Mapped[str] = mapped_column(String(512), nullable=False, default="")
+    title: Mapped[str] = mapped_column(String(512), nullable=False, default="")
+    job_type: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    message: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    payload_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+    created_at: Mapped[str] = mapped_column(String(32), nullable=False, default="", index=True)
+    updated_at: Mapped[str] = mapped_column(String(32), nullable=False, default="", index=True)
+
+
+class SubtitleCaptchaTask(_PluginDBBase):
+    """插件自有数据库中的待处理验证码任务表。"""
+
+    __tablename__ = "subtitle_captcha_tasks"
+
+    task_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    challenge_id: Mapped[str] = mapped_column(String(128), nullable=False, default="", index=True)
+    web_token: Mapped[str] = mapped_column(String(128), nullable=False, default="", index=True)
+    media_name: Mapped[str] = mapped_column(String(512), nullable=False, default="")
+    payload_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+    created_at: Mapped[str] = mapped_column(String(32), nullable=False, default="", index=True)
+    updated_at: Mapped[str] = mapped_column(String(32), nullable=False, default="", index=True)
 
 
 class _SubtitleStatusInput(BaseModel):
@@ -68,7 +102,7 @@ class SubtitleAgentBridge(_PluginBase):
     plugin_name = "Subtitle Agent Bridge"
     plugin_desc = "调用外部 MoviePilot Subtitle Agent 自动检索并下载字幕。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.1.0"
+    plugin_version = "1.2.0"
     plugin_author = "jun9100"
     author_url = "https://github.com/jun9100/moviepilot-subtitleagentbridge"
     plugin_config_prefix = "subtitleagentbridge_"
@@ -261,6 +295,28 @@ class SubtitleAgentBridge(_PluginBase):
     _season_episode_pattern = re.compile(r"[Ss](\d{1,2})[Ee](\d{1,3})")
     _year_pattern = re.compile(r"\b(19\d{2}|20\d{2})\b")
 
+    def __init__(self) -> None:
+        super().__init__()
+        self._manual_job_lock = threading.RLock()
+        self._captcha_task_lock = threading.RLock()
+        self._db_init_lock = threading.Lock()
+        self._db_ready_engine: Optional[Any] = None
+        self._legacy_db_migrated: bool = False
+        self._periodic_run_lock = threading.Lock()
+        self._recent_captcha_submit_lock = threading.Lock()
+        self._periodic_thread: Optional[threading.Thread] = None
+        self._periodic_stop_event: Optional[threading.Event] = None
+        self._manual_notice_cache: set[str] = set()
+        self._media_probe_cache: Dict[str, Dict[str, Any]] = {}
+        self._nfo_chinese_cache: Dict[str, bool] = {}
+        self._season_embedded_hint_cache: Dict[str, bool] = {}
+        self._recent_captcha_submits: Dict[str, float] = {}
+        self._agent_tool_classes: Optional[Tuple[Any, List[Type[Any]]]] = None
+
+    def get_database_models(self) -> List[Type[Any]]:
+        """声明插件自有数据库模型，由宿主在启动时统一建表与释放连接池。"""
+        return [SubtitleManualJob, SubtitleCaptchaTask]
+
     def init_plugin(self, config: dict = None):
         self.__stop_periodic_worker()
         if not config:
@@ -309,6 +365,8 @@ class SubtitleAgentBridge(_PluginBase):
         self._nfo_chinese_cache = {}
         self._season_embedded_hint_cache = {}
         self._recent_captcha_submits = {}
+        self._legacy_db_migrated = False
+        self.__migrate_legacy_plugin_data()
         self.__cleanup_captcha_tasks()
         self.__cleanup_manual_jobs()
         self.__start_periodic_worker()
@@ -1303,37 +1361,74 @@ class SubtitleAgentBridge(_PluginBase):
             "authorization",
             "secret",
         }
-        _sensitive_query_keys = {
-            "apikey",
-            "api_key",
+        _sensitive_query_tokens = (
+            "key",
             "token",
-            "web_token",
-            "password",
             "secret",
-        }
+            "password",
+            "passwd",
+            "cookie",
+            "auth",
+            "sig",
+        )
+        _url_pattern = re.compile(r"https?://[^\s\"'<>]+", re.IGNORECASE)
         _truncate_list_keys = {"items", "skipped_files", "missing_files", "errors", "downloaded"}
 
-        def _redact_url_value(value: str) -> str:
-            if not value or ("?" not in value):
-                return value
-            try:
-                parts = urlsplit(value)
-            except ValueError:
-                return value
-            if not parts.query:
-                return value
-            pairs = parse_qsl(parts.query, keep_blank_values=True)
+        def _redact_query_pairs(query: str) -> Tuple[str, bool]:
+            if not query:
+                return query, False
+            pairs = parse_qsl(query, keep_blank_values=True)
             changed = False
             cleaned_pairs: List[Tuple[str, str]] = []
             for qk, qv in pairs:
-                if qk.lower() in _sensitive_query_keys:
+                if any(tok in qk.lower() for tok in _sensitive_query_tokens):
                     cleaned_pairs.append((qk, "[REDACTED]"))
                     changed = True
                 else:
                     cleaned_pairs.append((qk, qv))
             if not changed:
+                return query, False
+            return urlencode(cleaned_pairs), True
+
+        def _redact_single_url(match: re.Match) -> str:
+            raw_url = match.group(0)
+            try:
+                parts = urlsplit(raw_url)
+            except ValueError:
+                return raw_url
+            netloc = parts.netloc
+            query = parts.query
+            fragment = parts.fragment
+            changed = False
+            if "@" in netloc:
+                _, hostport = netloc.rsplit("@", 1)
+                netloc = f"[REDACTED]@{hostport}"
+                changed = True
+            if query:
+                new_query, q_changed = _redact_query_pairs(query)
+                if q_changed:
+                    query = new_query
+                    changed = True
+            if fragment:
+                if "?" in fragment:
+                    frag_path, frag_query = fragment.split("?", 1)
+                    new_frag_query, f_changed = _redact_query_pairs(frag_query)
+                    if f_changed:
+                        fragment = f"{frag_path}?{new_frag_query}"
+                        changed = True
+                elif "=" in fragment:
+                    new_frag, f_changed = _redact_query_pairs(fragment)
+                    if f_changed:
+                        fragment = new_frag
+                        changed = True
+            if not changed:
+                return raw_url
+            return urlunsplit((parts.scheme, netloc, parts.path, query, fragment))
+
+        def _redact_url_value(value: str) -> str:
+            if not value or "://" not in value:
                 return value
-            return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(cleaned_pairs), parts.fragment))
+            return _url_pattern.sub(_redact_single_url, value)
 
         def _sanitize_tool_data(value: Any, *, truncate_lists: bool = False) -> Any:
             if isinstance(value, dict):
@@ -1506,6 +1601,7 @@ class SubtitleAgentBridge(_PluginBase):
 
     def stop_service(self):
         self._agent_tool_classes = None
+        self._db_ready_engine = None
         self.__stop_periodic_worker()
 
     def close(self) -> None:
@@ -2148,8 +2244,9 @@ class SubtitleAgentBridge(_PluginBase):
         if apikey and not self.__safe_eq(apikey, settings.API_TOKEN):
             return Response(success=False, message="API密钥错误")
 
-        self.__cleanup_manual_jobs()
-        jobs = self.__load_manual_jobs()
+        with self._manual_job_lock:
+            self.__cleanup_manual_jobs()
+            jobs = self.__load_manual_jobs()
         normalized_job_id = str(job_id or "").strip()
         if normalized_job_id:
             payload = jobs.get(normalized_job_id)
@@ -2178,8 +2275,9 @@ class SubtitleAgentBridge(_PluginBase):
         return Response(success=True, message="通知已发送")
 
     def __render_manual_job_status(self, job_id: str = "") -> str:
-        self.__cleanup_manual_jobs()
-        jobs = self.__load_manual_jobs()
+        with self._manual_job_lock:
+            self.__cleanup_manual_jobs()
+            jobs = self.__load_manual_jobs()
         normalized = str(job_id or "").strip()
         if normalized:
             job = jobs.get(normalized)
@@ -4810,66 +4908,66 @@ class SubtitleAgentBridge(_PluginBase):
         if not challenge_id:
             return None
 
-        tasks = self.__load_captcha_tasks()
-        for task_id, task in tasks.items():
-            if str(task.get("challenge_id") or "").strip() == challenge_id:
-                task["media_name"] = media_name
-                task["target_file"] = target_file
-                task["title"] = str(title or task.get("title") or "").strip()
-                task["media_type"] = self.__normalize_media_type(media_type) or str(task.get("media_type") or "").strip()
-                task["year"] = self.__to_int(year) or self.__to_int(task.get("year"))
-                task["season"] = self.__to_int(season) or self.__to_int(task.get("season"))
-                task["episode"] = self.__to_int(episode) or self.__to_int(task.get("episode"))
-                task["language"] = self.__normalize_subtitle_language_tag(
-                    subtitle_language or task.get("language") or "zh",
-                    fallback="zh",
-                )
-                detail_url = str(captcha_payload.get("detail_url") or "").strip()
-                if detail_url:
-                    task["detail_url"] = detail_url
-                image_path = str(captcha_payload.get("image_path") or "").strip()
-                if image_path:
-                    task["image_path"] = image_path
-                task["image_available"] = bool(captcha_payload.get("image_available"))
-                task["web_token"] = str(task.get("web_token") or "").strip() or secrets.token_hex(16)
-                task["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                self.__save_captcha_tasks(tasks)
-                task["task_id"] = task_id
-                task["image_url"] = (
-                    self.__compose_url(str(task.get("image_path") or ""))
-                    if bool(task.get("image_available")) and str(task.get("image_path") or "").strip()
-                    else ""
-                )
-                task["web_url"] = self.__compose_web_url(
-                    self.__build_captcha_web_path(task["web_token"])
-                )
-                return task
+        with self._captcha_task_lock:
+            tasks = self.__load_captcha_tasks()
+            for task_id, task in tasks.items():
+                if str(task.get("challenge_id") or "").strip() == challenge_id:
+                    task["media_name"] = media_name
+                    task["target_file"] = target_file
+                    task["title"] = str(title or task.get("title") or "").strip()
+                    task["media_type"] = self.__normalize_media_type(media_type) or str(task.get("media_type") or "").strip()
+                    task["year"] = self.__to_int(year) or self.__to_int(task.get("year"))
+                    task["season"] = self.__to_int(season) or self.__to_int(task.get("season"))
+                    task["episode"] = self.__to_int(episode) or self.__to_int(task.get("episode"))
+                    task["language"] = self.__normalize_subtitle_language_tag(
+                        subtitle_language or task.get("language") or "zh",
+                        fallback="zh",
+                    )
+                    detail_url = str(captcha_payload.get("detail_url") or "").strip()
+                    if detail_url:
+                        task["detail_url"] = detail_url
+                    image_path = str(captcha_payload.get("image_path") or "").strip()
+                    if image_path:
+                        task["image_path"] = image_path
+                    task["image_available"] = bool(captcha_payload.get("image_available"))
+                    task["web_token"] = str(task.get("web_token") or "").strip() or secrets.token_hex(16)
+                    task["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    self.__upsert_captcha_task(task_id=task_id, payload=task)
+                    task["task_id"] = task_id
+                    task["image_url"] = (
+                        self.__compose_url(str(task.get("image_path") or ""))
+                        if bool(task.get("image_available")) and str(task.get("image_path") or "").strip()
+                        else ""
+                    )
+                    task["web_url"] = self.__compose_web_url(
+                        self.__build_captcha_web_path(task["web_token"])
+                    )
+                    return task
 
-        task_id = uuid4().hex[:8]
-        image_path = str(captcha_payload.get("image_path") or "").strip()
-        image_available = bool(captcha_payload.get("image_available"))
-        web_token = secrets.token_hex(16)
-        task = {
-            "challenge_id": challenge_id,
-            "media_name": media_name,
-            "target_file": target_file,
-            "title": str(title or "").strip(),
-            "media_type": self.__normalize_media_type(media_type),
-            "year": self.__to_int(year),
-            "season": self.__to_int(season),
-            "episode": self.__to_int(episode),
-            "language": self.__normalize_subtitle_language_tag(subtitle_language, fallback="zh"),
-            "provider": str(captcha_payload.get("provider") or "").strip(),
-            "subtitle_id": str(captcha_payload.get("subtitle_id") or "").strip(),
-            "image_path": image_path,
-            "image_available": image_available,
-            "web_token": web_token,
-            "detail_url": str(captcha_payload.get("detail_url") or "").strip(),
-            "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        }
-        tasks[task_id] = task
-        self.__save_captcha_tasks(tasks)
+            task_id = uuid4().hex[:8]
+            image_path = str(captcha_payload.get("image_path") or "").strip()
+            image_available = bool(captcha_payload.get("image_available"))
+            web_token = secrets.token_hex(16)
+            task = {
+                "challenge_id": challenge_id,
+                "media_name": media_name,
+                "target_file": target_file,
+                "title": str(title or "").strip(),
+                "media_type": self.__normalize_media_type(media_type),
+                "year": self.__to_int(year),
+                "season": self.__to_int(season),
+                "episode": self.__to_int(episode),
+                "language": self.__normalize_subtitle_language_tag(subtitle_language, fallback="zh"),
+                "provider": str(captcha_payload.get("provider") or "").strip(),
+                "subtitle_id": str(captcha_payload.get("subtitle_id") or "").strip(),
+                "image_path": image_path,
+                "image_available": image_available,
+                "web_token": web_token,
+                "detail_url": str(captcha_payload.get("detail_url") or "").strip(),
+                "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            }
+            self.__upsert_captcha_task(task_id=task_id, payload=task)
         task["task_id"] = task_id
         task["image_url"] = self.__compose_url(image_path) if (image_path and image_available) else ""
         task["web_url"] = self.__compose_web_url(self.__build_captcha_web_path(web_token))
@@ -4894,14 +4992,14 @@ class SubtitleAgentBridge(_PluginBase):
         normalized_task_id = str(task_id or "").strip().lower()
         web_token = str(task.get("web_token") or "").strip()
         if not web_token and normalized_task_id:
-            web_token = secrets.token_hex(16)
-            tasks = self.__load_captcha_tasks()
-            existing = tasks.get(normalized_task_id)
-            if isinstance(existing, dict):
-                existing["web_token"] = web_token
-                tasks[normalized_task_id] = existing
-                self.__save_captcha_tasks(tasks)
-                task = existing
+            with self._captcha_task_lock:
+                web_token = secrets.token_hex(16)
+                tasks = self.__load_captcha_tasks()
+                existing = tasks.get(normalized_task_id)
+                if isinstance(existing, dict):
+                    existing["web_token"] = web_token
+                    self.__upsert_captcha_task(task_id=normalized_task_id, payload=existing)
+                    task = existing
         image_path = str(task.get("image_path") or "").strip()
         image_available = bool(task.get("image_available"))
         image_url = self.__compose_url(image_path) if (image_available and image_path) else ""
@@ -5036,91 +5134,428 @@ class SubtitleAgentBridge(_PluginBase):
 </body>
 </html>"""
 
+    def __get_db_handle(self) -> Optional[Any]:
+        """获取插件自有数据库句柄，并在宿主建库前按需懒创建表结构。"""
+        getter = getattr(self, "get_database", None)
+        if not callable(getter):
+            return None
+        handle = getter()
+        if handle is None:
+            return None
+        engine = getattr(handle, "engine", None)
+        if engine is None:
+            return None
+        if self._db_ready_engine is not engine:
+            with self._db_init_lock:
+                if self._db_ready_engine is not engine:
+                    _PluginDBBase.metadata.create_all(bind=engine, checkfirst=True)
+                    self._db_ready_engine = engine
+        return handle
+
+    def __clear_legacy_data_key(self, key: str) -> None:
+        deleter = getattr(self, "del_data", None)
+        if callable(deleter):
+            deleter(key)
+        else:
+            self.save_data(key, {})
+
+    @staticmethod
+    def __is_timestamp_expired(created_text: Any, *, ttl_hours: int, now: datetime) -> bool:
+        text = str(created_text or "").strip()
+        try:
+            created_at = datetime.strptime(text, "%Y-%m-%d %H:%M:%S")
+        except Exception:
+            return True
+        return (now - created_at) > timedelta(hours=ttl_hours)
+
+    @staticmethod
+    def __decode_payload_json(raw_json: Any, fallback: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        if isinstance(raw_json, str) and raw_json:
+            try:
+                parsed = json.loads(raw_json)
+                if isinstance(parsed, dict):
+                    return parsed
+            except Exception:
+                pass
+        return dict(fallback or {})
+
+    @classmethod
+    def __manual_job_row(cls, job_id: str, payload: Dict[str, Any]) -> SubtitleManualJob:
+        item = dict(payload or {})
+        item["job_id"] = job_id
+        now_text = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        return SubtitleManualJob(
+            job_id=job_id,
+            status=str(item.get("status") or "queued").strip()[:32] or "queued",
+            media_name=str(item.get("media_name") or "").strip()[:512],
+            title=str(item.get("title") or "").strip()[:512],
+            job_type=str(item.get("job_type") or "").strip()[:64],
+            message=str(item.get("message") or ""),
+            payload_json=json.dumps(item, ensure_ascii=False, default=str),
+            created_at=str(item.get("created_at") or now_text).strip()[:32],
+            updated_at=str(item.get("updated_at") or item.get("created_at") or now_text).strip()[:32],
+        )
+
+    @classmethod
+    def __captcha_task_row(cls, task_id: str, payload: Dict[str, Any]) -> SubtitleCaptchaTask:
+        item = dict(payload or {})
+        now_text = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        return SubtitleCaptchaTask(
+            task_id=task_id,
+            challenge_id=str(item.get("challenge_id") or "").strip()[:128],
+            web_token=str(item.get("web_token") or "").strip()[:128],
+            media_name=str(item.get("media_name") or "").strip()[:512],
+            payload_json=json.dumps(item, ensure_ascii=False, default=str),
+            created_at=str(item.get("created_at") or now_text).strip()[:32],
+            updated_at=str(item.get("updated_at") or item.get("created_at") or now_text).strip()[:32],
+        )
+
+    def __migrate_legacy_plugin_data(self) -> None:
+        """将旧版 save_data() 中的验证码与手动任务一次性迁移至插件自有数据库。"""
+        if self._legacy_db_migrated:
+            return
+        handle = self.__get_db_handle()
+        if handle is None:
+            return
+        now = datetime.now()
+        with self._captcha_task_lock:
+            raw_captchas = self.get_data("captcha_tasks")
+            if isinstance(raw_captchas, dict) and raw_captchas:
+                with handle.session() as session:
+                    try:
+                        existing_ids = set(session.execute(select(SubtitleCaptchaTask.task_id)).scalars().all())
+                        for task_id, payload in raw_captchas.items():
+                            if not isinstance(payload, dict):
+                                continue
+                            key = str(task_id or "").strip()
+                            if not key or key in existing_ids:
+                                continue
+                            if self.__is_timestamp_expired(
+                                payload.get("created_at"),
+                                ttl_hours=self._captcha_task_ttl_hours,
+                                now=now,
+                            ):
+                                continue
+                            session.add(self.__captcha_task_row(key, payload))
+                            existing_ids.add(key)
+                        session.commit()
+                    except Exception:
+                        session.rollback()
+                        raise
+                self.__clear_legacy_data_key("captcha_tasks")
+
+        with self._manual_job_lock:
+            raw_jobs = self.get_data("manual_jobs")
+            if isinstance(raw_jobs, dict) and raw_jobs:
+                with handle.session() as session:
+                    try:
+                        existing_ids = set(session.execute(select(SubtitleManualJob.job_id)).scalars().all())
+                        for job_id, payload in raw_jobs.items():
+                            if not isinstance(payload, dict):
+                                continue
+                            key = str(job_id or "").strip()
+                            if not key or key in existing_ids:
+                                continue
+                            if self.__is_timestamp_expired(
+                                payload.get("created_at"),
+                                ttl_hours=self._manual_job_ttl_hours,
+                                now=now,
+                            ):
+                                continue
+                            session.add(self.__manual_job_row(key, payload))
+                            existing_ids.add(key)
+                        session.commit()
+                    except Exception:
+                        session.rollback()
+                        raise
+                self.__clear_legacy_data_key("manual_jobs")
+
+        self._legacy_db_migrated = True
+
     def __load_captcha_tasks(self) -> Dict[str, Dict[str, Any]]:
-        self.__cleanup_captcha_tasks()
-        raw = self.get_data("captcha_tasks") or {}
-        if not isinstance(raw, dict):
-            return {}
-        clean: Dict[str, Dict[str, Any]] = {}
-        for task_id, payload in raw.items():
-            if not isinstance(payload, dict):
-                continue
-            key = str(task_id or "").strip()
-            if key:
-                clean[key] = dict(payload)
-        return clean
+        with self._captcha_task_lock:
+            self.__cleanup_captcha_tasks()
+            handle = self.__get_db_handle()
+            if handle is not None:
+                with handle.session() as session:
+                    rows = session.execute(select(SubtitleCaptchaTask)).scalars().all()
+                    clean: Dict[str, Dict[str, Any]] = {}
+                    for row in rows:
+                        key = str(row.task_id or "").strip()
+                        if not key:
+                            continue
+                        clean[key] = self.__decode_payload_json(row.payload_json)
+                    return clean
+            raw = self.get_data("captcha_tasks") or {}
+            if not isinstance(raw, dict):
+                return {}
+            clean_legacy: Dict[str, Dict[str, Any]] = {}
+            for task_id, payload in raw.items():
+                if not isinstance(payload, dict):
+                    continue
+                key = str(task_id or "").strip()
+                if key:
+                    clean_legacy[key] = dict(payload)
+            return clean_legacy
 
     def __save_captcha_tasks(self, tasks: Dict[str, Dict[str, Any]]) -> None:
-        self.save_data("captcha_tasks", tasks)
+        with self._captcha_task_lock:
+            handle = self.__get_db_handle()
+            if handle is None:
+                self.save_data("captcha_tasks", tasks)
+                return
+            normalized: Dict[str, Dict[str, Any]] = {}
+            for task_id, payload in (tasks or {}).items():
+                if not isinstance(payload, dict):
+                    continue
+                key = str(task_id or "").strip()
+                if key:
+                    normalized[key] = dict(payload)
+            with handle.session() as session:
+                try:
+                    existing_rows = {
+                        row.task_id: row
+                        for row in session.execute(select(SubtitleCaptchaTask)).scalars().all()
+                    }
+                    for old_id in list(existing_rows.keys()):
+                        if old_id not in normalized:
+                            session.delete(existing_rows[old_id])
+                    for key, payload in normalized.items():
+                        new_row = self.__captcha_task_row(key, payload)
+                        if key in existing_rows:
+                            cur = existing_rows[key]
+                            cur.challenge_id = new_row.challenge_id
+                            cur.web_token = new_row.web_token
+                            cur.media_name = new_row.media_name
+                            cur.payload_json = new_row.payload_json
+                            cur.created_at = new_row.created_at
+                            cur.updated_at = new_row.updated_at
+                        else:
+                            session.add(new_row)
+                    session.commit()
+                except Exception:
+                    session.rollback()
+                    raise
+
+    def __upsert_captcha_task(self, *, task_id: str, payload: Dict[str, Any]) -> None:
+        key = str(task_id or "").strip()
+        if not key or not isinstance(payload, dict):
+            return
+        with self._captcha_task_lock:
+            handle = self.__get_db_handle()
+            if handle is None:
+                tasks = self.__load_captcha_tasks()
+                tasks[key] = dict(payload)
+                self.save_data("captcha_tasks", tasks)
+                return
+            with handle.session() as session:
+                try:
+                    new_row = self.__captcha_task_row(key, payload)
+                    existing = session.get(SubtitleCaptchaTask, key)
+                    if existing is not None:
+                        existing.challenge_id = new_row.challenge_id
+                        existing.web_token = new_row.web_token
+                        existing.media_name = new_row.media_name
+                        existing.payload_json = new_row.payload_json
+                        existing.created_at = new_row.created_at
+                        existing.updated_at = new_row.updated_at
+                    else:
+                        session.add(new_row)
+                    session.commit()
+                except Exception:
+                    session.rollback()
+                    raise
+
+    def __delete_captcha_task(self, *, task_id: str) -> None:
+        key = str(task_id or "").strip()
+        if not key:
+            return
+        with self._captcha_task_lock:
+            handle = self.__get_db_handle()
+            if handle is None:
+                tasks = self.__load_captcha_tasks()
+                if key in tasks:
+                    tasks.pop(key, None)
+                    self.save_data("captcha_tasks", tasks)
+                return
+            with handle.session() as session:
+                try:
+                    session.execute(delete(SubtitleCaptchaTask).where(SubtitleCaptchaTask.task_id == key))
+                    session.commit()
+                except Exception:
+                    session.rollback()
+                    raise
 
     def __cleanup_captcha_tasks(self) -> None:
-        raw = self.get_data("captcha_tasks") or {}
-        if not isinstance(raw, dict):
-            return
+        with self._captcha_task_lock:
+            handle = self.__get_db_handle()
+            now = datetime.now()
+            if handle is not None:
+                with handle.session() as session:
+                    try:
+                        rows = session.execute(select(SubtitleCaptchaTask)).scalars().all()
+                        expired_ids = [
+                            row.task_id
+                            for row in rows
+                            if self.__is_timestamp_expired(
+                                row.created_at,
+                                ttl_hours=self._captcha_task_ttl_hours,
+                                now=now,
+                            )
+                        ]
+                        if expired_ids:
+                            session.execute(
+                                delete(SubtitleCaptchaTask).where(
+                                    SubtitleCaptchaTask.task_id.in_(expired_ids)
+                                )
+                            )
+                            session.commit()
+                    except Exception:
+                        session.rollback()
+                        raise
+                return
 
-        now = datetime.now()
-        valid: Dict[str, Dict[str, Any]] = {}
-        changed = False
-        for task_id, payload in raw.items():
-            if not isinstance(payload, dict):
-                changed = True
-                continue
-            created_text = str(payload.get("created_at") or "").strip()
-            try:
-                created_at = datetime.strptime(created_text, "%Y-%m-%d %H:%M:%S")
-            except Exception:
-                changed = True
-                continue
-            if (now - created_at) > timedelta(hours=self._captcha_task_ttl_hours):
-                changed = True
-                continue
-            valid[str(task_id)] = dict(payload)
-
-        if changed:
-            self.__save_captcha_tasks(valid)
+            raw = self.get_data("captcha_tasks") or {}
+            if not isinstance(raw, dict):
+                return
+            valid: Dict[str, Dict[str, Any]] = {}
+            changed = False
+            for task_id, payload in raw.items():
+                if not isinstance(payload, dict):
+                    changed = True
+                    continue
+                if self.__is_timestamp_expired(
+                    payload.get("created_at"),
+                    ttl_hours=self._captcha_task_ttl_hours,
+                    now=now,
+                ):
+                    changed = True
+                    continue
+                valid[str(task_id)] = dict(payload)
+            if changed:
+                self.save_data("captcha_tasks", valid)
 
     def __load_manual_jobs(self) -> Dict[str, Dict[str, Any]]:
-        raw = self.get_data("manual_jobs") or {}
-        if not isinstance(raw, dict):
-            return {}
-        clean: Dict[str, Dict[str, Any]] = {}
-        for job_id, payload in raw.items():
-            if not isinstance(payload, dict):
-                continue
-            key = str(job_id or "").strip()
-            if not key:
-                continue
-            item = dict(payload)
-            item["job_id"] = key
-            clean[key] = item
-        return clean
+        with self._manual_job_lock:
+            handle = self.__get_db_handle()
+            if handle is not None:
+                with handle.session() as session:
+                    rows = session.execute(select(SubtitleManualJob)).scalars().all()
+                    clean: Dict[str, Dict[str, Any]] = {}
+                    for row in rows:
+                        key = str(row.job_id or "").strip()
+                        if not key:
+                            continue
+                        item = self.__decode_payload_json(row.payload_json)
+                        item["job_id"] = key
+                        clean[key] = item
+                    return clean
+            raw = self.get_data("manual_jobs") or {}
+            if not isinstance(raw, dict):
+                return {}
+            clean_legacy: Dict[str, Dict[str, Any]] = {}
+            for job_id, payload in raw.items():
+                if not isinstance(payload, dict):
+                    continue
+                key = str(job_id or "").strip()
+                if not key:
+                    continue
+                item = dict(payload)
+                item["job_id"] = key
+                clean_legacy[key] = item
+            return clean_legacy
 
     def __save_manual_jobs(self, jobs: Dict[str, Dict[str, Any]]) -> None:
-        self.save_data("manual_jobs", jobs)
+        with self._manual_job_lock:
+            handle = self.__get_db_handle()
+            if handle is None:
+                self.save_data("manual_jobs", jobs)
+                return
+            normalized: Dict[str, Dict[str, Any]] = {}
+            for job_id, payload in (jobs or {}).items():
+                if not isinstance(payload, dict):
+                    continue
+                key = str(job_id or "").strip()
+                if key:
+                    item = dict(payload)
+                    item["job_id"] = key
+                    normalized[key] = item
+            with handle.session() as session:
+                try:
+                    existing_rows = {
+                        row.job_id: row
+                        for row in session.execute(select(SubtitleManualJob)).scalars().all()
+                    }
+                    for old_id in list(existing_rows.keys()):
+                        if old_id not in normalized:
+                            session.delete(existing_rows[old_id])
+                    for key, payload in normalized.items():
+                        new_row = self.__manual_job_row(key, payload)
+                        if key in existing_rows:
+                            cur = existing_rows[key]
+                            cur.status = new_row.status
+                            cur.media_name = new_row.media_name
+                            cur.title = new_row.title
+                            cur.job_type = new_row.job_type
+                            cur.message = new_row.message
+                            cur.payload_json = new_row.payload_json
+                            cur.created_at = new_row.created_at
+                            cur.updated_at = new_row.updated_at
+                        else:
+                            session.add(new_row)
+                    session.commit()
+                except Exception:
+                    session.rollback()
+                    raise
 
     def __cleanup_manual_jobs(self) -> None:
-        raw = self.get_data("manual_jobs") or {}
-        if not isinstance(raw, dict):
-            return
-        now = datetime.now()
-        valid: Dict[str, Dict[str, Any]] = {}
-        changed = False
-        for job_id, payload in raw.items():
-            if not isinstance(payload, dict):
-                changed = True
-                continue
-            created_text = str(payload.get("created_at") or "").strip()
-            try:
-                created_at = datetime.strptime(created_text, "%Y-%m-%d %H:%M:%S")
-            except Exception:
-                changed = True
-                continue
-            if (now - created_at) > timedelta(hours=self._manual_job_ttl_hours):
-                changed = True
-                continue
-            valid[str(job_id)] = dict(payload)
-        if changed:
-            self.__save_manual_jobs(valid)
+        with self._manual_job_lock:
+            handle = self.__get_db_handle()
+            now = datetime.now()
+            if handle is not None:
+                with handle.session() as session:
+                    try:
+                        rows = session.execute(select(SubtitleManualJob)).scalars().all()
+                        expired_ids = [
+                            row.job_id
+                            for row in rows
+                            if self.__is_timestamp_expired(
+                                row.created_at,
+                                ttl_hours=self._manual_job_ttl_hours,
+                                now=now,
+                            )
+                        ]
+                        if expired_ids:
+                            session.execute(
+                                delete(SubtitleManualJob).where(
+                                    SubtitleManualJob.job_id.in_(expired_ids)
+                                )
+                            )
+                            session.commit()
+                    except Exception:
+                        session.rollback()
+                        raise
+                return
+
+            raw = self.get_data("manual_jobs") or {}
+            if not isinstance(raw, dict):
+                return
+            valid: Dict[str, Dict[str, Any]] = {}
+            changed = False
+            for job_id, payload in raw.items():
+                if not isinstance(payload, dict):
+                    changed = True
+                    continue
+                if self.__is_timestamp_expired(
+                    payload.get("created_at"),
+                    ttl_hours=self._manual_job_ttl_hours,
+                    now=now,
+                ):
+                    changed = True
+                    continue
+                valid[str(job_id)] = dict(payload)
+            if changed:
+                self.save_data("manual_jobs", valid)
 
     def __save_manual_job(self, *, job_id: str, payload: Dict[str, Any]) -> None:
         normalized = str(job_id or "").strip()
@@ -5128,11 +5563,33 @@ class SubtitleAgentBridge(_PluginBase):
             return
         with self._manual_job_lock:
             self.__cleanup_manual_jobs()
-            jobs = self.__load_manual_jobs()
-            item = dict(payload or {})
-            item["job_id"] = normalized
-            jobs[normalized] = item
-            self.__save_manual_jobs(jobs)
+            handle = self.__get_db_handle()
+            if handle is None:
+                jobs = self.__load_manual_jobs()
+                item = dict(payload or {})
+                item["job_id"] = normalized
+                jobs[normalized] = item
+                self.save_data("manual_jobs", jobs)
+                return
+            with handle.session() as session:
+                try:
+                    new_row = self.__manual_job_row(normalized, payload)
+                    existing = session.get(SubtitleManualJob, normalized)
+                    if existing is not None:
+                        existing.status = new_row.status
+                        existing.media_name = new_row.media_name
+                        existing.title = new_row.title
+                        existing.job_type = new_row.job_type
+                        existing.message = new_row.message
+                        existing.payload_json = new_row.payload_json
+                        existing.created_at = new_row.created_at
+                        existing.updated_at = new_row.updated_at
+                    else:
+                        session.add(new_row)
+                    session.commit()
+                except Exception:
+                    session.rollback()
+                    raise
 
     def __update_manual_job(self, *, job_id: str, status: str, message: str, result_data: Optional[dict] = None) -> None:
         normalized = str(job_id or "").strip()
@@ -5140,17 +5597,45 @@ class SubtitleAgentBridge(_PluginBase):
             return
         with self._manual_job_lock:
             self.__cleanup_manual_jobs()
-            jobs = self.__load_manual_jobs()
-            payload = jobs.get(normalized)
-            if not isinstance(payload, dict):
+            handle = self.__get_db_handle()
+            if handle is None:
+                jobs = self.__load_manual_jobs()
+                payload = jobs.get(normalized)
+                if not isinstance(payload, dict):
+                    return
+                payload["status"] = str(status or "").strip() or "running"
+                payload["message"] = str(message or "").strip()
+                payload["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                if isinstance(result_data, dict):
+                    payload["result_data"] = dict(result_data)
+                jobs[normalized] = payload
+                self.save_data("manual_jobs", jobs)
                 return
-            payload["status"] = str(status or "").strip() or "running"
-            payload["message"] = str(message or "").strip()
-            payload["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            if isinstance(result_data, dict):
-                payload["result_data"] = dict(result_data)
-            jobs[normalized] = payload
-            self.__save_manual_jobs(jobs)
+            with handle.session() as session:
+                try:
+                    existing = session.get(SubtitleManualJob, normalized)
+                    if existing is None:
+                        return
+                    payload = self.__decode_payload_json(existing.payload_json)
+                    payload["job_id"] = normalized
+                    payload["status"] = str(status or "").strip() or "running"
+                    payload["message"] = str(message or "").strip()
+                    payload["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    if isinstance(result_data, dict):
+                        payload["result_data"] = dict(result_data)
+                    updated_row = self.__manual_job_row(normalized, payload)
+                    existing.status = updated_row.status
+                    existing.media_name = updated_row.media_name
+                    existing.title = updated_row.title
+                    existing.job_type = updated_row.job_type
+                    existing.message = updated_row.message
+                    existing.payload_json = updated_row.payload_json
+                    existing.created_at = updated_row.created_at
+                    existing.updated_at = updated_row.updated_at
+                    session.commit()
+                except Exception:
+                    session.rollback()
+                    raise
 
     def __submit_captcha_task(
         self,
@@ -5171,8 +5656,9 @@ class SubtitleAgentBridge(_PluginBase):
                 )
             return response
 
-        tasks = self.__load_captcha_tasks()
-        task = tasks.get(normalized_task_id)
+        with self._captcha_task_lock:
+            tasks = self.__load_captcha_tasks()
+            task = tasks.get(normalized_task_id)
         if not isinstance(task, dict):
             response = Response(success=False, message="验证码任务不存在或已过期")
             if message_context:
@@ -5205,12 +5691,15 @@ class SubtitleAgentBridge(_PluginBase):
         if not content:
             refreshed = self.__extract_captcha_payload(error_data)
             if refreshed:
-                task["challenge_id"] = str(refreshed.get("challenge_id") or task.get("challenge_id") or "").strip()
-                task["image_path"] = str(refreshed.get("image_path") or task.get("image_path") or "").strip()
-                task["image_available"] = bool(refreshed.get("image_available"))
-                task["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                tasks[normalized_task_id] = task
-                self.__save_captcha_tasks(tasks)
+                with self._captcha_task_lock:
+                    latest = self.__load_captcha_tasks().get(normalized_task_id)
+                    if isinstance(latest, dict):
+                        latest["challenge_id"] = str(refreshed.get("challenge_id") or latest.get("challenge_id") or "").strip()
+                        latest["image_path"] = str(refreshed.get("image_path") or latest.get("image_path") or "").strip()
+                        latest["image_available"] = bool(refreshed.get("image_available"))
+                        latest["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                        self.__upsert_captcha_task(task_id=normalized_task_id, payload=latest)
+                        task = latest
 
             failure_message = self.__normalize_failure_message(message, "验证码提交失败")
             response = Response(
@@ -5256,11 +5745,9 @@ class SubtitleAgentBridge(_PluginBase):
         )
         if target_file:
             task["target_file"] = target_file
-            tasks[normalized_task_id] = task
-            self.__save_captcha_tasks(tasks)
+            self.__upsert_captcha_task(task_id=normalized_task_id, payload=task)
         if not target_file:
-            tasks.pop(normalized_task_id, None)
-            self.__save_captcha_tasks(tasks)
+            self.__delete_captcha_task(task_id=normalized_task_id)
             response = Response(
                 success=True,
                 message="验证码通过，字幕已下载（未写入文件，因 target_file 为空）",
@@ -5300,8 +5787,7 @@ class SubtitleAgentBridge(_PluginBase):
                 )
             return response
 
-        tasks.pop(normalized_task_id, None)
-        self.__save_captcha_tasks(tasks)
+        self.__delete_captcha_task(task_id=normalized_task_id)
         response_message = f"字幕下载完成: {subtitle_path}"
         if sync_note:
             response_message = f"{response_message}（{sync_note}）"
@@ -5320,8 +5806,9 @@ class SubtitleAgentBridge(_PluginBase):
 
     def __refresh_captcha_task(self, *, task_id: str) -> Response:
         normalized_task_id = str(task_id or "").strip().lower()
-        tasks = self.__load_captcha_tasks()
-        task = tasks.get(normalized_task_id)
+        with self._captcha_task_lock:
+            tasks = self.__load_captcha_tasks()
+            task = tasks.get(normalized_task_id)
         if not isinstance(task, dict):
             return Response(success=False, message="验证码任务不存在或已过期")
 
@@ -5331,12 +5818,15 @@ class SubtitleAgentBridge(_PluginBase):
         )
         refreshed = self.__extract_captcha_payload(error_data)
         if refreshed:
-            task["challenge_id"] = str(refreshed.get("challenge_id") or task.get("challenge_id") or "").strip()
-            task["image_path"] = str(refreshed.get("image_path") or task.get("image_path") or "").strip()
-            task["image_available"] = bool(refreshed.get("image_available"))
-            task["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            tasks[normalized_task_id] = task
-            self.__save_captcha_tasks(tasks)
+            with self._captcha_task_lock:
+                latest = self.__load_captcha_tasks().get(normalized_task_id)
+                if isinstance(latest, dict):
+                    latest["challenge_id"] = str(refreshed.get("challenge_id") or latest.get("challenge_id") or "").strip()
+                    latest["image_path"] = str(refreshed.get("image_path") or latest.get("image_path") or "").strip()
+                    latest["image_available"] = bool(refreshed.get("image_available"))
+                    latest["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    self.__upsert_captcha_task(task_id=normalized_task_id, payload=latest)
+                    task = latest
 
             data = self.__captcha_task_response_data(
                 error_data=error_data,
@@ -5352,7 +5842,7 @@ class SubtitleAgentBridge(_PluginBase):
             if not isinstance(data, dict):
                 data = self.__captcha_task_view_data(
                     task_id=normalized_task_id,
-                    task=tasks.get(normalized_task_id),
+                    task=task,
                 )
             return Response(success=False, message="验证码已刷新，请填写最新验证码", data=data)
 
@@ -5813,8 +6303,9 @@ class SubtitleAgentBridge(_PluginBase):
         )
 
     def __pick_manual_import_job(self, *, job_id: str = "") -> Optional[Dict[str, Any]]:
-        self.__cleanup_manual_jobs()
-        jobs = self.__load_manual_jobs()
+        with self._manual_job_lock:
+            self.__cleanup_manual_jobs()
+            jobs = self.__load_manual_jobs()
         normalized = str(job_id or "").strip().lower()
         if normalized:
             payload = jobs.get(normalized)

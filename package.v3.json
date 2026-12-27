@@ -3,13 +3,14 @@
     "name": "Subtitle Agent Bridge",
     "description": "调用外部 MoviePilot Subtitle Agent 自动检索并下载字幕。",
     "labels": "字幕,MoviePilot,自动化",
-    "version": "1.1.0",
+    "version": "1.2.0",
     "icon": "Moviepilot_A.png",
     "author": "jun9100",
     "level": 1,
     "system_version": ">=3.0.0",
     "release": false,
     "history": {
+      "v1.2.0": "将手动任务与验证码队列迁移至 MoviePilot V3 插件自有数据库（get_database_models() + 一次性旧数据迁移与回退兼容），补齐 job_status/渲染/导入路径加锁、Agent 工具 URL userinfo/大小写/fragment 脱敏及 max_files=0 钳位断言。",
       "v1.1.0": "新增 MoviePilot V3 仪表板（get_dashboard）、移动端桌面小组件（get_widgets/get_widget_data）、声明式通知类型（get_notification_types）及管理员级 AI Agent 工具（subtitle_agent_status / subtitle_agent_download / subtitle_agent_backfill）。",
       "v1.0.1": "为 /captcha_web 的 401/404 早退错误页补齐移动端 viewport 与居中排版样式，加固 CI 最小权限与相对/通配导入边界校验，新增 Python 3.14 测试矩阵。",
       "v1.0.0": "新增 MoviePilot V3 专用实现：迁移至 app.sdk 公开接口与 MessageType/NotificationChannel 契约，支持统一媒体身份解析、多存储实例本地校验、跳过音乐入库事件及 V3 API 响应/鉴权模型适配。"
