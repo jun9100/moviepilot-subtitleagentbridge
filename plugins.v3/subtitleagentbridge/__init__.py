@@ -102,7 +102,7 @@ class SubtitleAgentBridge(_PluginBase):
     plugin_name = "Subtitle Agent Bridge"
     plugin_desc = "调用外部 MoviePilot Subtitle Agent 自动检索并下载字幕。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.2.0"
+    plugin_version = "1.2.1"
     plugin_author = "jun9100"
     author_url = "https://github.com/jun9100/moviepilot-subtitleagentbridge"
     plugin_config_prefix = "subtitleagentbridge_"
@@ -139,7 +139,12 @@ class SubtitleAgentBridge(_PluginBase):
     _periodic_thread: Optional[threading.Thread] = None
     _periodic_stop_event: Optional[threading.Event] = None
     _periodic_run_lock = threading.Lock()
-    _manual_job_lock = threading.Lock()
+    _manual_job_lock = threading.RLock()
+    _captcha_task_lock = threading.RLock()
+    _db_init_lock = threading.Lock()
+    _db_ready_engine: Optional[Any] = None
+    _legacy_db_migrated: bool = False
+    _MAX_DB_PK_LEN: int = 64
     _chat_backfill_lock_wait_seconds: int = 180
     _media_probe_cache: Dict[str, Dict[str, Any]] = {}
     _nfo_chinese_cache: Dict[str, bool] = {}
@@ -1371,31 +1376,62 @@ class SubtitleAgentBridge(_PluginBase):
             "auth",
             "sig",
         )
-        _url_pattern = re.compile(r"https?://[^\s\"'<>]+", re.IGNORECASE)
+        _url_pattern = re.compile(r"(?<![a-z0-9+.-])[a-z][a-z0-9+.-]{0,31}://[^\s\"'<>]+", re.IGNORECASE)
+        _max_redact_depth = 4
         _truncate_list_keys = {"items", "skipped_files", "missing_files", "errors", "downloaded"}
 
-        def _redact_query_pairs(query: str) -> Tuple[str, bool]:
+        def _redact_query_pairs(query: str, _depth: int = 0) -> Tuple[str, bool]:
             if not query:
                 return query, False
+            segments = query.split("?")
+            if len(segments) > 1:
+                changed_any = False
+                cleaned_segs: List[str] = []
+                for seg in segments:
+                    new_seg, seg_changed = _redact_query_pairs(seg, _depth=_depth)
+                    cleaned_segs.append(new_seg)
+                    changed_any = changed_any or seg_changed
+                if not changed_any:
+                    return query, False
+                return "?".join(cleaned_segs), True
             pairs = parse_qsl(query, keep_blank_values=True)
             changed = False
             cleaned_pairs: List[Tuple[str, str]] = []
             for qk, qv in pairs:
                 if any(tok in qk.lower() for tok in _sensitive_query_tokens):
-                    cleaned_pairs.append((qk, "[REDACTED]"))
+                    if "=" in qk:
+                        cleaned_pairs.append((qk.split("=", 1)[0], "[REDACTED]"))
+                    else:
+                        cleaned_pairs.append((qk, "[REDACTED]"))
                     changed = True
+                elif "://" in qk and not qv:
+                    redacted_qk = _redact_url_value(qk, _depth=_depth + 1)
+                    if redacted_qk != qk:
+                        cleaned_pairs.append((redacted_qk, qv))
+                        changed = True
+                    else:
+                        cleaned_pairs.append((qk, qv))
+                elif "://" in qv:
+                    redacted_qv = _redact_url_value(qv, _depth=_depth + 1)
+                    if redacted_qv != qv:
+                        cleaned_pairs.append((qk, redacted_qv))
+                        changed = True
+                    else:
+                        cleaned_pairs.append((qk, qv))
                 else:
                     cleaned_pairs.append((qk, qv))
             if not changed:
                 return query, False
             return urlencode(cleaned_pairs), True
 
-        def _redact_single_url(match: re.Match) -> str:
+        def _redact_single_url(match: re.Match, _depth: int = 0) -> str:
             raw_url = match.group(0)
+            if _depth >= _max_redact_depth:
+                return "[REDACTED_URL]" if ("@" in raw_url or "=" in raw_url or "://" in raw_url) else raw_url
             try:
                 parts = urlsplit(raw_url)
             except ValueError:
-                return raw_url
+                return "[REDACTED_URL]"
             netloc = parts.netloc
             query = parts.query
             fragment = parts.fragment
@@ -1405,30 +1441,47 @@ class SubtitleAgentBridge(_PluginBase):
                 netloc = f"[REDACTED]@{hostport}"
                 changed = True
             if query:
-                new_query, q_changed = _redact_query_pairs(query)
+                new_query, q_changed = _redact_query_pairs(query, _depth=_depth)
                 if q_changed:
                     query = new_query
                     changed = True
             if fragment:
-                if "?" in fragment:
-                    frag_path, frag_query = fragment.split("?", 1)
-                    new_frag_query, f_changed = _redact_query_pairs(frag_query)
-                    if f_changed:
-                        fragment = f"{frag_path}?{new_frag_query}"
-                        changed = True
-                elif "=" in fragment:
-                    new_frag, f_changed = _redact_query_pairs(fragment)
-                    if f_changed:
-                        fragment = new_frag
-                        changed = True
+                frag_parts = fragment.split("?")
+                frag_changed = False
+                if "=" in frag_parts[0] or "%3d" in frag_parts[0].lower():
+                    new_head, head_changed = _redact_query_pairs(frag_parts[0], _depth=_depth)
+                    if head_changed:
+                        frag_parts[0] = new_head
+                        frag_changed = True
+                elif "://" in frag_parts[0]:
+                    new_head = _redact_url_value(frag_parts[0], _depth=_depth + 1)
+                    if new_head != frag_parts[0]:
+                        frag_parts[0] = new_head
+                        frag_changed = True
+                for idx in range(1, len(frag_parts)):
+                    if "=" in frag_parts[idx] or "%3d" in frag_parts[idx].lower():
+                        new_seg, seg_changed = _redact_query_pairs(frag_parts[idx], _depth=_depth)
+                        if seg_changed:
+                            frag_parts[idx] = new_seg
+                            frag_changed = True
+                    elif "://" in frag_parts[idx]:
+                        new_seg = _redact_url_value(frag_parts[idx], _depth=_depth + 1)
+                        if new_seg != frag_parts[idx]:
+                            frag_parts[idx] = new_seg
+                            frag_changed = True
+                if frag_changed:
+                    fragment = "?".join(frag_parts)
+                    changed = True
             if not changed:
                 return raw_url
             return urlunsplit((parts.scheme, netloc, parts.path, query, fragment))
 
-        def _redact_url_value(value: str) -> str:
+        def _redact_url_value(value: str, _depth: int = 0) -> str:
             if not value or "://" not in value:
                 return value
-            return _url_pattern.sub(_redact_single_url, value)
+            if _depth >= _max_redact_depth:
+                return "[REDACTED_URL]"
+            return _url_pattern.sub(lambda m: _redact_single_url(m, _depth=_depth), value)
 
         def _sanitize_tool_data(value: Any, *, truncate_lists: bool = False) -> Any:
             if isinstance(value, dict):
@@ -5230,6 +5283,11 @@ class SubtitleAgentBridge(_PluginBase):
                             key = str(task_id or "").strip()
                             if not key or key in existing_ids:
                                 continue
+                            if len(key) > self._MAX_DB_PK_LEN:
+                                logger.warning(
+                                    f"[SubtitleAgentBridge] 跳过超长验证码任务 ID（长度 {len(key)} > {self._MAX_DB_PK_LEN}）"
+                                )
+                                continue
                             if self.__is_timestamp_expired(
                                 payload.get("created_at"),
                                 ttl_hours=self._captcha_task_ttl_hours,
@@ -5255,6 +5313,11 @@ class SubtitleAgentBridge(_PluginBase):
                                 continue
                             key = str(job_id or "").strip()
                             if not key or key in existing_ids:
+                                continue
+                            if len(key) > self._MAX_DB_PK_LEN:
+                                logger.warning(
+                                    f"[SubtitleAgentBridge] 跳过超长手动任务 ID（长度 {len(key)} > {self._MAX_DB_PK_LEN}）"
+                                )
                                 continue
                             if self.__is_timestamp_expired(
                                 payload.get("created_at"),
@@ -5309,7 +5372,7 @@ class SubtitleAgentBridge(_PluginBase):
                 if not isinstance(payload, dict):
                     continue
                 key = str(task_id or "").strip()
-                if key:
+                if key and len(key) <= self._MAX_DB_PK_LEN:
                     normalized[key] = dict(payload)
             with handle.session() as session:
                 try:
@@ -5339,7 +5402,7 @@ class SubtitleAgentBridge(_PluginBase):
 
     def __upsert_captcha_task(self, *, task_id: str, payload: Dict[str, Any]) -> None:
         key = str(task_id or "").strip()
-        if not key or not isinstance(payload, dict):
+        if not key or len(key) > self._MAX_DB_PK_LEN or not isinstance(payload, dict):
             return
         with self._captcha_task_lock:
             handle = self.__get_db_handle()
@@ -5368,7 +5431,7 @@ class SubtitleAgentBridge(_PluginBase):
 
     def __delete_captcha_task(self, *, task_id: str) -> None:
         key = str(task_id or "").strip()
-        if not key:
+        if not key or len(key) > self._MAX_DB_PK_LEN:
             return
         with self._captcha_task_lock:
             handle = self.__get_db_handle()
@@ -5476,7 +5539,7 @@ class SubtitleAgentBridge(_PluginBase):
                 if not isinstance(payload, dict):
                     continue
                 key = str(job_id or "").strip()
-                if key:
+                if key and len(key) <= self._MAX_DB_PK_LEN:
                     item = dict(payload)
                     item["job_id"] = key
                     normalized[key] = item
@@ -5559,7 +5622,7 @@ class SubtitleAgentBridge(_PluginBase):
 
     def __save_manual_job(self, *, job_id: str, payload: Dict[str, Any]) -> None:
         normalized = str(job_id or "").strip()
-        if not normalized:
+        if not normalized or len(normalized) > self._MAX_DB_PK_LEN:
             return
         with self._manual_job_lock:
             self.__cleanup_manual_jobs()
@@ -5593,7 +5656,7 @@ class SubtitleAgentBridge(_PluginBase):
 
     def __update_manual_job(self, *, job_id: str, status: str, message: str, result_data: Optional[dict] = None) -> None:
         normalized = str(job_id or "").strip()
-        if not normalized:
+        if not normalized or len(normalized) > self._MAX_DB_PK_LEN:
             return
         with self._manual_job_lock:
             self.__cleanup_manual_jobs()
@@ -5744,8 +5807,13 @@ class SubtitleAgentBridge(_PluginBase):
             episode=self.__to_int(task.get("episode")),
         )
         if target_file:
-            task["target_file"] = target_file
-            self.__upsert_captcha_task(task_id=normalized_task_id, payload=task)
+            with self._captcha_task_lock:
+                latest = self.__load_captcha_tasks().get(normalized_task_id)
+                if isinstance(latest, dict):
+                    latest["target_file"] = target_file
+                    latest["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    self.__upsert_captcha_task(task_id=normalized_task_id, payload=latest)
+                    task = latest
         if not target_file:
             self.__delete_captcha_task(task_id=normalized_task_id)
             response = Response(
