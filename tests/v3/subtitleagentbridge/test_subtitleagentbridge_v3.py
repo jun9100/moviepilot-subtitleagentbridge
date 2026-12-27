@@ -12,9 +12,25 @@ from typing import Any, Generic, Optional, TypeVar
 import pytest
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
+from sqlalchemy import create_engine, inspect as sa_inspect, select
+from sqlalchemy.orm import DeclarativeBase, Session, scoped_session, sessionmaker
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 V3_PLUGINS_ROOT = REPO_ROOT / "plugins.v3"
+
+_OPEN_STUB_ENGINES: list[Any] = []
+
+
+@pytest.fixture(autouse=True)
+def _dispose_stub_db_engines():
+    """Dispose all SQLite engines created by stubbed app.sdk.database after each test."""
+    yield
+    while _OPEN_STUB_ENGINES:
+        engine = _OPEN_STUB_ENGINES.pop()
+        try:
+            engine.dispose()
+        except Exception:
+            pass
 
 
 def _ensure_stub_host(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> SimpleNamespace:
@@ -104,9 +120,37 @@ def _ensure_stub_host(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Simple
         def get_storage(self, ref: str) -> Any:
             return state.storages.get(ref)
 
+    class _PluginDBHandle:
+        def __init__(self, db_path: Path) -> None:
+            self.plugin_id = "SubtitleAgentBridge"
+            self.db_path = db_path
+            self.schema = None
+            self.owns_engine = True
+            self.engine = create_engine(f"sqlite:///{db_path}", future=True)
+            _OPEN_STUB_ENGINES.append(self.engine)
+            self.session_factory = sessionmaker(bind=self.engine)
+            self.scoped_session_factory = scoped_session(self.session_factory)
+
+        def session(self) -> Session:
+            return self.session_factory()
+
+        def scoped_session(self) -> Session:
+            return self.scoped_session_factory()
+
+        def dispose(self) -> None:
+            self.scoped_session_factory.remove()
+            self.engine.dispose()
+
+    def _plugin_declarative_base():
+        class _PluginBaseModel(DeclarativeBase):
+            pass
+
+        return _PluginBaseModel
+
     class _PluginBase:
         def __init__(self) -> None:
             self._data: dict[str, Any] = {}
+            self._db_handle: Optional[_PluginDBHandle] = None
 
         def save_data(self, key: str, value: Any) -> None:
             self._data[key] = value
@@ -114,8 +158,16 @@ def _ensure_stub_host(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Simple
         def get_data(self, key: str) -> Any:
             return self._data.get(key)
 
+        def del_data(self, key: str) -> None:
+            self._data.pop(key, None)
+
         def get_data_path(self) -> Path:
             return tmp_path
+
+        def get_database(self) -> _PluginDBHandle:
+            if self._db_handle is None:
+                self._db_handle = _PluginDBHandle(tmp_path / "plugin.db")
+            return self._db_handle
 
         def post_message(self, **kwargs: Any) -> None:
             state.posted_messages.append(kwargs)
@@ -153,6 +205,10 @@ def _ensure_stub_host(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Simple
     cfg_mod = types.ModuleType("app.sdk.config")
     cfg_mod.settings = SimpleNamespace(API_TOKEN=state.api_token)
     monkeypatch.setitem(sys.modules, "app.sdk.config", cfg_mod)
+
+    db_mod = types.ModuleType("app.sdk.database")
+    db_mod.plugin_declarative_base = _plugin_declarative_base
+    monkeypatch.setitem(sys.modules, "app.sdk.database", db_mod)
 
     evt_mod = types.ModuleType("app.sdk.events")
     evt_mod.Event = Event
@@ -192,11 +248,11 @@ def test_metadata_and_version_sync(monkeypatch: pytest.MonkeyPatch, tmp_path: Pa
     pkg_v2 = json.loads((REPO_ROOT / "package.v2.json").read_text(encoding="utf-8"))["SubtitleAgentBridge"]
     pkg_v1 = json.loads((REPO_ROOT / "package.json").read_text(encoding="utf-8"))["SubtitleAgentBridge"]
 
-    assert plugin.plugin_version == "1.1.0"
+    assert plugin.plugin_version == "1.2.0"
     assert plugin.supports_storage_instances is True
     assert pkg_v3["version"] == plugin.plugin_version
     assert pkg_v3["system_version"] == ">=3.0.0"
-    assert list(pkg_v3["history"].keys())[:2] == ["v1.1.0", "v1.0.1"]
+    assert list(pkg_v3["history"].keys())[:3] == ["v1.2.0", "v1.1.0", "v1.0.1"]
     assert pkg_v2.get("v3") is False
     assert pkg_v1.get("v3") is False
 
@@ -260,8 +316,7 @@ def test_captcha_web_security_hardening(monkeypatch: pytest.MonkeyPatch, tmp_pat
     from datetime import datetime
 
     valid_token = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4"
-    plugin.save_data(
-        "captcha_tasks",
+    plugin._SubtitleAgentBridge__save_captcha_tasks(
         {
             "t1": {
                 "challenge_id": "c1",
@@ -273,7 +328,7 @@ def test_captcha_web_security_hardening(monkeypatch: pytest.MonkeyPatch, tmp_pat
                 "image_available": True,
                 "detail_url": "data:text/html,<script>alert(1)</script>",
             }
-        },
+        }
     )
     ok_page = plugin.captcha_web(token=valid_token)
     body = ok_page.body.decode("utf-8")
@@ -524,8 +579,7 @@ def test_dashboard_widgets_notifications_and_agent_tools(
                 "failed": 0,
             },
         )
-        plugin.save_data(
-            "captcha_tasks",
+        plugin._SubtitleAgentBridge__save_captcha_tasks(
             {
                 "cap1": {
                     "challenge_id": "ch1",
@@ -534,7 +588,7 @@ def test_dashboard_widgets_notifications_and_agent_tools(
                     "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                     "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                 }
-            },
+            }
         )
 
         # Dashboard
@@ -652,22 +706,21 @@ def test_dashboard_widgets_notifications_and_agent_tools(
         assert state.api_token not in status_out
         assert secret_web_token not in status_out
 
-        # job_id lookup must recursively redact sensitive keys and token query params in web_url
-        plugin.save_data(
-            "manual_jobs",
-            {
-                "job123": {
-                    "job_id": "job123",
-                    "media_name": "Dune (2021)",
-                    "status": "captcha_required",
-                    "message": "需要验证码",
-                    "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                    "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                    "result_data": {
-                        "web_url": f"https://mp.example/api/v1/plugin/SubtitleAgentBridge/captcha_web?token={secret_web_token}",
-                        "nested": {"cookie": "sid=secret", "password": "pw", "ok": True},
-                    },
-                }
+        # job_id lookup must recursively redact sensitive keys and token/userinfo/fragment params in URLs
+        plugin._SubtitleAgentBridge__save_manual_job(
+            job_id="job123",
+            payload={
+                "job_id": "job123",
+                "media_name": "Dune (2021)",
+                "status": "captcha_required",
+                "message": "err HTTPS://user:pass@mp.example/cap?TOKEN=msgsec&id=42#apikey=fragsec&tab=1 failed",
+                "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "result_data": {
+                    "web_url": f"https://mp.example/api/v1/plugin/SubtitleAgentBridge/captcha_web?token={secret_web_token}",
+                    "alt_url": "HTTPS://admin:pw@mp.example/p#/view?secret=s2&ok=1",
+                    "nested": {"cookie": "sid=secret", "password": "pw", "ok": True},
+                },
             },
         )
         job_out = asyncio.run(by_name["subtitle_agent_status"].run(job_id="job123"))
@@ -675,6 +728,14 @@ def test_dashboard_widgets_notifications_and_agent_tools(
         assert job_json["success"] is True
         assert secret_web_token not in job_out
         assert "sid=secret" not in job_out
+        assert "user:pass" not in job_out
+        assert "msgsec" not in job_out
+        assert "fragsec" not in job_out
+        assert "admin:pw" not in job_out
+        assert "secret=s2" not in job_out
+        assert "id=42" in job_json["data"]["message"]
+        assert "tab=1" in job_json["data"]["message"]
+        assert "ok=1" in job_json["data"]["result_data"]["alt_url"]
         assert "token=%5BREDACTED%5D" in job_json["data"]["result_data"]["web_url"]
         assert job_json["data"]["result_data"]["nested"] == {"ok": True}
 
@@ -699,23 +760,26 @@ def test_dashboard_widgets_notifications_and_agent_tools(
         assert dl_json["data"]["job_id"] == "j1"
         assert secret_web_token not in dl_out
 
-        # Backfill tool truncates items/skipped_files/missing_files/errors to <= 20
-        with monkeypatch.context() as mp:
-            mp.setattr(
-                plugin,
-                "backfill_directory",
-                lambda **_kw: sys.modules["app.schemas.response"].Response(
-                    success=True,
-                    message="ok",
-                    data={
-                        "items": [f"item-{i}" for i in range(30)],
-                        "skipped_files": [f"skip-{i}" for i in range(35)],
-                        "missing_files": [f"miss-{i}" for i in range(25)],
-                        "errors": [f"err-{i}" for i in range(25)],
-                    },
-                ),
+        # Backfill tool truncates items/skipped_files/missing_files/errors to <= 20 and clamps max_files=0 -> 1
+        forwarded_max_files: list[int] = []
+
+        def _fake_backfill(**kw):
+            forwarded_max_files.append(kw["max_files"])
+            return sys.modules["app.schemas.response"].Response(
+                success=True,
+                message="ok",
+                data={
+                    "items": [f"item-{i}" for i in range(30)],
+                    "skipped_files": [f"skip-{i}" for i in range(35)],
+                    "missing_files": [f"miss-{i}" for i in range(25)],
+                    "errors": [f"err-{i}" for i in range(25)],
+                },
             )
+
+        with monkeypatch.context() as mp:
+            mp.setattr(plugin, "backfill_directory", _fake_backfill)
             trunc_out = json.loads(asyncio.run(by_name["subtitle_agent_backfill"].run(directory=str(tmp_path), max_files=0)))
+            assert forwarded_max_files == [1]
             assert len(trunc_out["data"]["items"]) == 20
             assert len(trunc_out["data"]["skipped_files"]) == 20
             assert len(trunc_out["data"]["missing_files"]) == 20
@@ -737,3 +801,137 @@ def test_dashboard_widgets_notifications_and_agent_tools(
     finally:
         plugin.close()
         assert plugin._agent_tool_classes is None
+
+
+def test_plugin_database_models_and_legacy_migration(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import threading
+    from datetime import datetime, timedelta
+
+    state = _ensure_stub_host(monkeypatch, tmp_path=tmp_path)
+    mod = importlib.import_module("app.plugins.subtitleagentbridge")
+    plugin = mod.SubtitleAgentBridge()
+    try:
+        models = plugin.get_database_models()
+        assert models == [mod.SubtitleManualJob, mod.SubtitleCaptchaTask]
+
+        now = datetime.now()
+        fresh_ts = now.strftime("%Y-%m-%d %H:%M:%S")
+        old_cap_ts = (now - timedelta(hours=12)).strftime("%Y-%m-%d %H:%M:%S")
+        old_job_ts = (now - timedelta(hours=48)).strftime("%Y-%m-%d %H:%M:%S")
+
+        # Seed legacy PluginData before init_plugin (simulates upgrade from v1.1.0)
+        plugin.save_data(
+            "captcha_tasks",
+            {
+                "cap_fresh": {
+                    "challenge_id": "ch_fresh",
+                    "web_token": "tok_fresh",
+                    "media_name": "Fresh Cap",
+                    "created_at": fresh_ts,
+                    "updated_at": fresh_ts,
+                },
+                "cap_expired": {
+                    "challenge_id": "ch_old",
+                    "web_token": "tok_old",
+                    "media_name": "Expired Cap",
+                    "created_at": old_cap_ts,
+                    "updated_at": old_cap_ts,
+                },
+            },
+        )
+        plugin.save_data(
+            "manual_jobs",
+            {
+                "job_fresh": {
+                    "job_id": "job_fresh",
+                    "status": "queued",
+                    "media_name": "Fresh Job",
+                    "title": "Fresh Job",
+                    "message": "queued",
+                    "created_at": fresh_ts,
+                    "updated_at": fresh_ts,
+                },
+                "job_expired": {
+                    "job_id": "job_expired",
+                    "status": "failed",
+                    "media_name": "Expired Job",
+                    "created_at": old_job_ts,
+                    "updated_at": old_job_ts,
+                },
+            },
+        )
+
+        # Host calls init_plugin() BEFORE ensure_database(); tables must be lazily created
+        plugin.init_plugin({"enabled": True, "host": "http://127.0.0.1:8178", "periodic_enabled": False})
+
+        # Legacy PluginData keys cleared only after commit
+        assert plugin.get_data("captcha_tasks") is None
+        assert plugin.get_data("manual_jobs") is None
+
+        handle = plugin.get_database()
+        tables = set(sa_inspect(handle.engine).get_table_names())
+        assert {"subtitle_manual_jobs", "subtitle_captcha_tasks"}.issubset(tables)
+
+        with handle.session() as session:
+            cap_ids = list(session.execute(select(mod.SubtitleCaptchaTask.task_id)).scalars().all())
+            job_ids = list(session.execute(select(mod.SubtitleManualJob.job_id)).scalars().all())
+        assert cap_ids == ["cap_fresh"]
+        assert job_ids == ["job_fresh"]
+
+        # Targeted captcha upsert/delete + manual job update persist across fresh instance reload
+        plugin._SubtitleAgentBridge__upsert_captcha_task(
+            task_id="cap_new",
+            payload={"challenge_id": "c2", "web_token": "tok2", "media_name": "New Cap", "created_at": fresh_ts},
+        )
+        plugin._SubtitleAgentBridge__delete_captcha_task(task_id="cap_fresh")
+        plugin._SubtitleAgentBridge__update_manual_job(job_id="job_fresh", status="success", message="done")
+        plugin.close()
+
+        # Reload with a brand-new plugin instance reading the same plugin.db
+        plugin2 = mod.SubtitleAgentBridge()
+        plugin2._db_handle = plugin._db_handle
+        plugin2.init_plugin({"enabled": True, "host": "http://127.0.0.1:8178", "periodic_enabled": False})
+        assert list(plugin2._SubtitleAgentBridge__load_captcha_tasks().keys()) == ["cap_new"]
+        jobs2 = plugin2.job_status(job_id="job_fresh")
+        assert jobs2.success is True and jobs2.data["status"] == "success" and jobs2.data["message"] == "done"
+
+        # Concurrent job_status / save / update safety
+        errors: list[Exception] = []
+
+        def _worker(idx: int) -> None:
+            try:
+                jid = f"conc_{idx}"
+                plugin2._SubtitleAgentBridge__save_manual_job(
+                    job_id=jid,
+                    payload={"job_id": jid, "status": "queued", "media_name": f"M{idx}", "created_at": fresh_ts},
+                )
+                plugin2._SubtitleAgentBridge__update_manual_job(job_id=jid, status="running", message="ok")
+                assert plugin2.job_status(job_id=jid).success is True
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=_worker, args=(i,)) for i in range(6)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join(timeout=5.0)
+        assert not errors
+        plugin2.close()
+
+        # Fallback when get_database is absent
+        plugin_fb = mod.SubtitleAgentBridge()
+        with monkeypatch.context() as mp:
+            mp.setattr(plugin_fb, "get_database", lambda: None)
+            plugin_fb.init_plugin({"enabled": True, "host": "http://127.0.0.1:8178", "periodic_enabled": False})
+            plugin_fb._SubtitleAgentBridge__save_manual_job(
+                job_id="fb1",
+                payload={"job_id": "fb1", "status": "queued", "created_at": fresh_ts},
+            )
+            assert plugin_fb.job_status(job_id="fb1").success is True
+            plugin_fb.close()
+
+        assert state.api_token == "test-token-v3"
+    finally:
+        plugin.close()

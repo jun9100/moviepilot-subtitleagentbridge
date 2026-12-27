@@ -2,7 +2,7 @@
 
 `SubtitleAgentBridge` 是用于对接 `moviepilot-subtitle-agent` 的 MoviePilot 插件。
 
-> 当前文档对应版本：V3 `v1.1.0`（最低要求 MoviePilot `>=3.0.0`）；V2 `v0.5.63`
+> 当前文档对应版本：V3 `v1.2.0`（最低要求 MoviePilot `>=3.0.0`）；V2 `v0.5.63`
 
 ## 插件作用
 
@@ -24,6 +24,7 @@
 - **仪表板（`get_dashboard` / `get_dashboard_meta`）**：键名 `overview`，展示运行状态、最近成功/失败数、待处理验证码数量、定时补字幕计划与近期任务摘要（自动刷新 60s，不含任何密钥或 `web_token`）。
 - **移动端桌面小组件（`get_widgets` / `get_widget_data`）**：键名 `overview`（`kind: "metrics"`），提供脱敏后的 4 项核心指标与最多 6 条待验证/近期任务摘要。
 - **声明式通知类型（`get_notification_types`）**：支持在 V3 通知模板设置页自定义并预览 `subtitle_downloaded`（字幕下载结果）、`subtitle_captcha_required`（验证码/人工处理提醒）、`subtitle_backfill_summary`（目录补字幕汇总）。
+- **插件自有数据库（`get_database_models`）**：将手动下载/回填/导入任务与待处理验证码队列持久化到插件隔离数据库表（`subtitle_manual_jobs`、`subtitle_captcha_tasks`），支持 SQLite 与 PostgreSQL，启动时自动一次性迁移旧版 `save_data()` 中的未过期记录并在事务提交后清理旧键（旧宿主缺少 `get_database()` 时自动回退）。
 - **AI Agent 工具（`get_agent_tools`，仅管理员可用）**：
   - `subtitle_agent_status`：只读查询运行状态、待验证队列及指定任务状态
   - `subtitle_agent_download`：异步提交字幕搜索下载任务
