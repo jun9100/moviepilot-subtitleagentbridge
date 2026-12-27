@@ -724,6 +724,9 @@ def test_dashboard_widgets_notifications_and_agent_tools(
                     "bad_url": "https://user:pass@[bad/path?token=badsec",
                     "nested_url": "https://mp.example/go?redirect=https%3A%2F%2Fother.example%2F%3Fsecret%3Dnestedsec&ok=2",
                     "pg_url": "postgresql://dbu:dbp@db.example/mp",
+                    "frag_url": "https://mp.example/app#https://fragdbu:fragdbp@db.example/mp",
+                    "deep_url": ("a://b?u=" * 250) + "x",
+                    "enc_key": "https://mp.example/enc?token%3Dencsec123",
                     "nested": {"cookie": "sid=secret", "password": "pw", "ok": True},
                 },
             },
@@ -744,6 +747,8 @@ def test_dashboard_widgets_notifications_and_agent_tools(
             "badsec",
             "nestedsec",
             "dbu:dbp",
+            "fragdbu:fragdbp",
+            "encsec123",
         ):
             assert leaked not in job_out, f"leaked {leaked} in {job_out}"
         assert "id=42" in job_json["data"]["message"]

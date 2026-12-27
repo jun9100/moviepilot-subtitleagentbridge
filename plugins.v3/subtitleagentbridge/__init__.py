@@ -1376,21 +1376,43 @@ class SubtitleAgentBridge(_PluginBase):
             "auth",
             "sig",
         )
-        _url_pattern = re.compile(r"[a-z][a-z0-9+.-]*://[^\s\"'<>]+", re.IGNORECASE)
+        _url_pattern = re.compile(r"(?<![a-z0-9+.-])[a-z][a-z0-9+.-]{0,31}://[^\s\"'<>]+", re.IGNORECASE)
+        _max_redact_depth = 4
         _truncate_list_keys = {"items", "skipped_files", "missing_files", "errors", "downloaded"}
 
-        def _redact_query_pairs(query: str) -> Tuple[str, bool]:
+        def _redact_query_pairs(query: str, _depth: int = 0) -> Tuple[str, bool]:
             if not query:
                 return query, False
+            segments = query.split("?")
+            if len(segments) > 1:
+                changed_any = False
+                cleaned_segs: List[str] = []
+                for seg in segments:
+                    new_seg, seg_changed = _redact_query_pairs(seg, _depth=_depth)
+                    cleaned_segs.append(new_seg)
+                    changed_any = changed_any or seg_changed
+                if not changed_any:
+                    return query, False
+                return "?".join(cleaned_segs), True
             pairs = parse_qsl(query, keep_blank_values=True)
             changed = False
             cleaned_pairs: List[Tuple[str, str]] = []
             for qk, qv in pairs:
                 if any(tok in qk.lower() for tok in _sensitive_query_tokens):
-                    cleaned_pairs.append((qk, "[REDACTED]"))
+                    if "=" in qk:
+                        cleaned_pairs.append((qk.split("=", 1)[0], "[REDACTED]"))
+                    else:
+                        cleaned_pairs.append((qk, "[REDACTED]"))
                     changed = True
+                elif "://" in qk and not qv:
+                    redacted_qk = _redact_url_value(qk, _depth=_depth + 1)
+                    if redacted_qk != qk:
+                        cleaned_pairs.append((redacted_qk, qv))
+                        changed = True
+                    else:
+                        cleaned_pairs.append((qk, qv))
                 elif "://" in qv:
-                    redacted_qv = _redact_url_value(qv)
+                    redacted_qv = _redact_url_value(qv, _depth=_depth + 1)
                     if redacted_qv != qv:
                         cleaned_pairs.append((qk, redacted_qv))
                         changed = True
@@ -1402,12 +1424,14 @@ class SubtitleAgentBridge(_PluginBase):
                 return query, False
             return urlencode(cleaned_pairs), True
 
-        def _redact_single_url(match: re.Match) -> str:
+        def _redact_single_url(match: re.Match, _depth: int = 0) -> str:
             raw_url = match.group(0)
+            if _depth >= _max_redact_depth:
+                return "[REDACTED_URL]" if ("@" in raw_url or "=" in raw_url or "://" in raw_url) else raw_url
             try:
                 parts = urlsplit(raw_url)
             except ValueError:
-                return "[REDACTED_URL]" if ("@" in raw_url or "=" in raw_url) else raw_url
+                return "[REDACTED_URL]"
             netloc = parts.netloc
             query = parts.query
             fragment = parts.fragment
@@ -1417,23 +1441,34 @@ class SubtitleAgentBridge(_PluginBase):
                 netloc = f"[REDACTED]@{hostport}"
                 changed = True
             if query:
-                new_query, q_changed = _redact_query_pairs(query)
+                new_query, q_changed = _redact_query_pairs(query, _depth=_depth)
                 if q_changed:
                     query = new_query
                     changed = True
             if fragment:
                 frag_parts = fragment.split("?")
                 frag_changed = False
-                if "=" in frag_parts[0]:
-                    new_head, head_changed = _redact_query_pairs(frag_parts[0])
+                if "=" in frag_parts[0] or "%3d" in frag_parts[0].lower():
+                    new_head, head_changed = _redact_query_pairs(frag_parts[0], _depth=_depth)
                     if head_changed:
                         frag_parts[0] = new_head
                         frag_changed = True
-                for idx in range(1, len(frag_parts)):
-                    new_seg, seg_changed = _redact_query_pairs(frag_parts[idx])
-                    if seg_changed:
-                        frag_parts[idx] = new_seg
+                elif "://" in frag_parts[0]:
+                    new_head = _redact_url_value(frag_parts[0], _depth=_depth + 1)
+                    if new_head != frag_parts[0]:
+                        frag_parts[0] = new_head
                         frag_changed = True
+                for idx in range(1, len(frag_parts)):
+                    if "=" in frag_parts[idx] or "%3d" in frag_parts[idx].lower():
+                        new_seg, seg_changed = _redact_query_pairs(frag_parts[idx], _depth=_depth)
+                        if seg_changed:
+                            frag_parts[idx] = new_seg
+                            frag_changed = True
+                    elif "://" in frag_parts[idx]:
+                        new_seg = _redact_url_value(frag_parts[idx], _depth=_depth + 1)
+                        if new_seg != frag_parts[idx]:
+                            frag_parts[idx] = new_seg
+                            frag_changed = True
                 if frag_changed:
                     fragment = "?".join(frag_parts)
                     changed = True
@@ -1441,10 +1476,12 @@ class SubtitleAgentBridge(_PluginBase):
                 return raw_url
             return urlunsplit((parts.scheme, netloc, parts.path, query, fragment))
 
-        def _redact_url_value(value: str) -> str:
+        def _redact_url_value(value: str, _depth: int = 0) -> str:
             if not value or "://" not in value:
                 return value
-            return _url_pattern.sub(_redact_single_url, value)
+            if _depth >= _max_redact_depth:
+                return "[REDACTED_URL]"
+            return _url_pattern.sub(lambda m: _redact_single_url(m, _depth=_depth), value)
 
         def _sanitize_tool_data(value: Any, *, truncate_lists: bool = False) -> Any:
             if isinstance(value, dict):
