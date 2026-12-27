@@ -996,8 +996,9 @@ class SubtitleAgentBridge(_PluginBase):
             if len(captcha_items) >= 6:
                 break
 
-        self.__cleanup_manual_jobs()
-        raw_jobs = self.__load_manual_jobs()
+        with self._manual_job_lock:
+            self.__cleanup_manual_jobs()
+            raw_jobs = self.__load_manual_jobs()
         recent_jobs: List[Dict[str, str]] = []
         for payload in sorted(
             raw_jobs.values(),
@@ -1291,6 +1292,67 @@ class SubtitleAgentBridge(_PluginBase):
                 return await runner("plugin", func, *args, **kwargs)
             return await asyncio.to_thread(func, *args, **kwargs)
 
+        _sensitive_keys = {
+            "apikey",
+            "api_key",
+            "token",
+            "web_token",
+            "password",
+            "cookie",
+            "cookies",
+            "authorization",
+            "secret",
+        }
+        _sensitive_query_keys = {
+            "apikey",
+            "api_key",
+            "token",
+            "web_token",
+            "password",
+            "secret",
+        }
+        _truncate_list_keys = {"items", "skipped_files", "missing_files", "errors", "downloaded"}
+
+        def _redact_url_value(value: str) -> str:
+            if not value or ("?" not in value):
+                return value
+            try:
+                parts = urlsplit(value)
+            except ValueError:
+                return value
+            if not parts.query:
+                return value
+            pairs = parse_qsl(parts.query, keep_blank_values=True)
+            changed = False
+            cleaned_pairs: List[Tuple[str, str]] = []
+            for qk, qv in pairs:
+                if qk.lower() in _sensitive_query_keys:
+                    cleaned_pairs.append((qk, "[REDACTED]"))
+                    changed = True
+                else:
+                    cleaned_pairs.append((qk, qv))
+            if not changed:
+                return value
+            return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(cleaned_pairs), parts.fragment))
+
+        def _sanitize_tool_data(value: Any, *, truncate_lists: bool = False) -> Any:
+            if isinstance(value, dict):
+                out: Dict[str, Any] = {}
+                for k, v in value.items():
+                    ks = str(k)
+                    if ks.lower() in _sensitive_keys:
+                        continue
+                    if truncate_lists and isinstance(v, list) and ks in _truncate_list_keys:
+                        out[ks] = [_sanitize_tool_data(item, truncate_lists=False) for item in v[:20]]
+                    else:
+                        out[ks] = _sanitize_tool_data(v, truncate_lists=False)
+                return out
+            if isinstance(value, list):
+                return [_sanitize_tool_data(item, truncate_lists=False) for item in value]
+            if isinstance(value, str):
+                return _redact_url_value(value)
+            return value
+
         class SubtitleAgentStatusTool(MoviePilotTool):
             _plugin_ref: ClassVar[Optional[weakref.ReferenceType[Any]]] = plugin_ref
             required_channel_scopes: ClassVar[tuple[str, ...]] = ()
@@ -1318,14 +1380,14 @@ class SubtitleAgentBridge(_PluginBase):
                     return json.dumps(
                         {
                             "success": bool(getattr(resp, "success", False)),
-                            "message": str(getattr(resp, "message", "")),
-                            "data": getattr(resp, "data", None),
+                            "message": _redact_url_value(str(getattr(resp, "message", ""))),
+                            "data": _sanitize_tool_data(getattr(resp, "data", None)),
                         },
                         ensure_ascii=False,
                         default=str,
                     )
                 snap = await _call_blocking(self, inst._SubtitleAgentBridge__build_status_snapshot)
-                return json.dumps({"success": True, "data": snap}, ensure_ascii=False, default=str)
+                return json.dumps({"success": True, "data": _sanitize_tool_data(snap)}, ensure_ascii=False, default=str)
 
         class SubtitleAgentDownloadTool(MoviePilotTool):
             _plugin_ref: ClassVar[Optional[weakref.ReferenceType[Any]]] = plugin_ref
@@ -1369,14 +1431,11 @@ class SubtitleAgentBridge(_PluginBase):
                     target_file=target_file,
                     languages=languages,
                 )
-                data = getattr(resp, "data", None)
-                if isinstance(data, dict):
-                    data = {k: v for k, v in data.items() if k not in {"apikey", "api_key", "token", "web_token"}}
                 return json.dumps(
                     {
                         "success": bool(getattr(resp, "success", False)),
-                        "message": str(getattr(resp, "message", "")),
-                        "data": data,
+                        "message": _redact_url_value(str(getattr(resp, "message", ""))),
+                        "data": _sanitize_tool_data(getattr(resp, "data", None)),
                     },
                     ensure_ascii=False,
                     default=str,
@@ -1414,7 +1473,8 @@ class SubtitleAgentBridge(_PluginBase):
                 inst = _get_active_plugin()
                 if inst is None:
                     return json.dumps({"success": False, "message": "插件未启用或已重载"}, ensure_ascii=False)
-                bounded_max = max(1, min(int(max_files or 20), 200))
+                raw_max = 20 if max_files is None else int(max_files)
+                bounded_max = max(1, min(raw_max, 200))
                 resp = await _call_blocking(
                     self,
                     inst.backfill_directory,
@@ -1426,19 +1486,11 @@ class SubtitleAgentBridge(_PluginBase):
                     max_files=bounded_max,
                     dry_run=bool(dry_run),
                 )
-                raw_data = getattr(resp, "data", None)
-                summary_data: Any = raw_data
-                if isinstance(raw_data, dict):
-                    summary_data = {
-                        k: (v[:20] if isinstance(v, list) and k in {"downloaded", "errors", "missing_files"} else v)
-                        for k, v in raw_data.items()
-                        if k not in {"apikey", "api_key", "token", "web_token"}
-                    }
                 return json.dumps(
                     {
                         "success": bool(getattr(resp, "success", False)),
-                        "message": str(getattr(resp, "message", "")),
-                        "data": summary_data,
+                        "message": _redact_url_value(str(getattr(resp, "message", ""))),
+                        "data": _sanitize_tool_data(getattr(resp, "data", None), truncate_lists=True),
                     },
                     ensure_ascii=False,
                     default=str,

@@ -652,6 +652,32 @@ def test_dashboard_widgets_notifications_and_agent_tools(
         assert state.api_token not in status_out
         assert secret_web_token not in status_out
 
+        # job_id lookup must recursively redact sensitive keys and token query params in web_url
+        plugin.save_data(
+            "manual_jobs",
+            {
+                "job123": {
+                    "job_id": "job123",
+                    "media_name": "Dune (2021)",
+                    "status": "captcha_required",
+                    "message": "需要验证码",
+                    "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    "result_data": {
+                        "web_url": f"https://mp.example/api/v1/plugin/SubtitleAgentBridge/captcha_web?token={secret_web_token}",
+                        "nested": {"cookie": "sid=secret", "password": "pw", "ok": True},
+                    },
+                }
+            },
+        )
+        job_out = asyncio.run(by_name["subtitle_agent_status"].run(job_id="job123"))
+        job_json = json.loads(job_out)
+        assert job_json["success"] is True
+        assert secret_web_token not in job_out
+        assert "sid=secret" not in job_out
+        assert "token=%5BREDACTED%5D" in job_json["data"]["result_data"]["web_url"]
+        assert job_json["data"]["result_data"]["nested"] == {"ok": True}
+
         # Mock download_subtitle_async so no background network thread runs
         monkeypatch.setattr(
             plugin,
@@ -659,7 +685,12 @@ def test_dashboard_widgets_notifications_and_agent_tools(
             lambda **kw: sys.modules["app.schemas.response"].Response(
                 success=True,
                 message="queued",
-                data={"job_id": "j1", "web_token": secret_web_token, "title": kw["title"]},
+                data={
+                    "job_id": "j1",
+                    "web_token": secret_web_token,
+                    "web_url": f"https://mp.example/cap?token={secret_web_token}",
+                    "title": kw["title"],
+                },
             ),
         )
         dl_out = asyncio.run(by_name["subtitle_agent_download"].run(title="Dune"))
@@ -667,6 +698,28 @@ def test_dashboard_widgets_notifications_and_agent_tools(
         assert dl_json["success"] is True
         assert dl_json["data"]["job_id"] == "j1"
         assert secret_web_token not in dl_out
+
+        # Backfill tool truncates items/skipped_files/missing_files/errors to <= 20
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                plugin,
+                "backfill_directory",
+                lambda **_kw: sys.modules["app.schemas.response"].Response(
+                    success=True,
+                    message="ok",
+                    data={
+                        "items": [f"item-{i}" for i in range(30)],
+                        "skipped_files": [f"skip-{i}" for i in range(35)],
+                        "missing_files": [f"miss-{i}" for i in range(25)],
+                        "errors": [f"err-{i}" for i in range(25)],
+                    },
+                ),
+            )
+            trunc_out = json.loads(asyncio.run(by_name["subtitle_agent_backfill"].run(directory=str(tmp_path), max_files=0)))
+            assert len(trunc_out["data"]["items"]) == 20
+            assert len(trunc_out["data"]["skipped_files"]) == 20
+            assert len(trunc_out["data"]["missing_files"]) == 20
+            assert len(trunc_out["data"]["errors"]) == 20
 
         scan_dir = tmp_path / "media"
         scan_dir.mkdir()
